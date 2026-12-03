@@ -1,14 +1,9 @@
 {
   "name": "learnings",
   "version": "1.0.0",
-  "description": "",
-  "license": "ISC",
-  "author": "",
+  "private": true,
+  "description": "Teaching workspaces and knowledge sources for learning libraries and codebases",
   "type": "module",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
   "devDependencies": {
     "tsx": "^4.23.15"
   },
