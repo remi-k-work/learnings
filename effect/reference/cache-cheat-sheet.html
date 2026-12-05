@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cache cheat sheet — Effect's Cache</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<style>
+  .glossary dt { font-weight: 600; margin-top: 0.8rem; }
+  .glossary dd { margin: 0.1rem 0 0 0; color: var(--muted); }
+  .glossary code { font-size: 0.8em; }
+  svg text { font-family: var(--sans); font-size: 11px; fill: var(--ink); }
+  svg .box { fill: #fff; stroke: var(--ink); stroke-width: 1; rx: 4; }
+  svg .dia { fill: var(--code-bg); stroke: var(--ink); stroke-width: 1; }
+  svg .lbl { fill: var(--muted); font-size: 10px; }
+</style>
+</head>
+<body>
+
+<p class="course">Reference &middot; keep open while coding</p>
+<p class="lesson-no">Effect <code>Cache</code> &middot; stable, <code>@since 4.0.0</code> &middot; lesson <a href="../lessons/0001-what-a-cache-guarantees.html">0001</a></p>
+<h1>Cache cheat sheet</h1>
+<p class="subtitle">The raw units: API, entry lifecycle, gotchas, glossary. Source of truth:
+<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts">packages/effect/src/Cache.ts</a>
+(<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts">f649b6d</a>).</p>
+
+<h2>The guarantees</h2>
+<ul>
+  <li><strong>Single-flight</strong> &mdash; concurrent misses on one key run the lookup once; all callers await the same entry fiber and share its result by reference.</li>
+  <li><strong>Exit-aware entries</strong> &mdash; successes <em>and failures</em> are cached; a failure re-fails until expiry, invalidation, or refresh.</li>
+  <li><strong>Bounded</strong> &mdash; <code>capacity</code> evicts oldest-first; a hit re-inserts the entry (recency refresh).</li>
+  <li><strong>Expiry</strong> &mdash; <code>timeToLive</code>: a fixed duration or a function of the exit; a zero TTL means &ldquo;never cache&rdquo;.</li>
+  <li><strong>Interrupt-safe</strong> &mdash; if all waiters are interrupted, the lookup fiber is interrupted and the entry removed; nothing poisoned is cached.</li>
+</ul>
+
+<h2>API</h2>
+<table>
+  <thead><tr><th>Function</th><th>What it does</th><th>Watch out</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><code>Cache.make({ lookup, capacity, timeToLive?, requireServicesAt? })</code></td>
+      <td>Builds the cache; <code>lookup</code> is an <code>Effect</code> per key.</td>
+      <td>Construction effect: <code>yield*</code> it. By default services are captured <em>now</em>; <code>requireServicesAt: "lookup"</code> leaves them on the <code>get</code> side instead.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.makeWith(lookup, { capacity, timeToLive(exit, key) })</code></td>
+      <td>Dynamic TTL per result/key.</td>
+      <td>Receives the whole <code>Exit</code> &mdash; easy to give failures a short TTL.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.get(cache, key)</code></td>
+      <td>Get-or-lookup; misses fork a lookup fiber everyone shares.</td>
+      <td>Failed lookups come back as the same failure. Returned values are shared objects.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.getOption(cache, key)</code></td>
+      <td>Read without triggering a lookup: <code>Option<A></code>.</td>
+      <td>Waits for a pending entry, and <em>fails</em> with the lookup&rsquo;s error if it failed. <code>None</code> = missing or expired.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.getSuccess(cache, key)</code></td>
+      <td>Like <code>getOption</code> but never waits, never fails.</td>
+      <td><code>Some</code> only when the entry already resolved successfully; pending/failed/missing &rarr; <code>None</code>.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.set(cache, key, value)</code></td>
+      <td>Insert/overwrite without calling <code>lookup</code>.</td>
+      <td>TTL rules still apply (zero TTL removes the key instead).</td>
+    </tr>
+    <tr>
+      <td><code>Cache.has(cache, key)</code></td>
+      <td>Is a non-expired entry present? No lookup.</td>
+      <td><code>true</code> for a <em>pending</em> entry too.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.invalidate(cache, key)</code> / <code>invalidateAll(cache)</code></td>
+      <td>Drop entry / drop everything.</td>
+      <td>The next <code>get</code> re-runs the lookup. In-flight lookups are untouched.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.invalidateWhen(cache, key, f)</code></td>
+      <td>Drop the entry when the cached value matches <code>f</code>.</td>
+      <td><code>false</code> for missing, failed, or pending entries; waits for pending values.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.refresh(cache, key)</code></td>
+      <td>Always calls <code>lookup</code>; overwrites on completion and resets TTL.</td>
+      <td>Readers during the refresh still get the <em>old</em> entry&rsquo;s value &mdash; the new entry lands only when the lookup finishes.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.size(cache)</code></td>
+      <td>Current entry count.</td>
+      <td>Counts expired-but-untouched entries; not the count of <em>valid</em> entries.</td>
+    </tr>
+    <tr>
+      <td><code>Cache.keys</code> / <code>values</code> / <code>entries(cache)</code></td>
+      <td>Iterables of keys / successful values / <code>[key, value]</code>.</td>
+      <td>Expired entries are filtered <em>and removed</em> as a side effect; failures excluded.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Entry lifecycle</h2>
+<svg viewBox="0 0 620 500" width="100%" role="img" aria-label="Cache entry lifecycle diagram">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1b1b1b"></path>
+    </marker>
+  </defs>
+
+  <rect class="box" x="180" y="8" width="200" height="32" rx="4"></rect>
+  <text x="280" y="28" text-anchor="middle">Cache.get(cache, key)</text>
+
+  <line x1="280" y1="40" x2="280" y2="66" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+
+  <polygon class="dia" points="280,66 390,98 280,130 170,98"></polygon>
+  <text x="280" y="102" text-anchor="middle">entry in map?</text>
+
+  <text class="lbl" x="336" y="88">yes</text>
+  <line x1="390" y1="98" x2="426" y2="98" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="430" y="82" width="170" height="32" rx="4"></rect>
+  <text x="515" y="103" text-anchor="middle">await fiber &rarr; value</text>
+
+  <text class="lbl" x="262" y="152">no</text>
+  <line x1="280" y1="130" x2="280" y2="156" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="170" y="160" width="220" height="32" rx="4"></rect>
+  <text x="280" y="181" text-anchor="middle">fork lookup &rarr; store Entry</text>
+
+  <line x1="280" y1="192" x2="280" y2="218" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <polygon class="dia" points="280,218 390,250 280,282 170,250"></polygon>
+  <text x="280" y="254" text-anchor="middle">exit interrupted?</text>
+
+  <text class="lbl" x="150" y="242">yes</text>
+  <line x1="170" y1="250" x2="126" y2="250" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="16" y="234" width="110" height="32" rx="4"></rect>
+  <text x="71" y="255" text-anchor="middle">remove entry</text>
+
+  <text class="lbl" x="262" y="302">no</text>
+  <line x1="280" y1="282" x2="280" y2="308" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="170" y="312" width="220" height="30" rx="4"></rect>
+  <text x="280" y="332" text-anchor="middle">ttl = timeToLive(exit, key)</text>
+
+  <line x1="280" y1="342" x2="280" y2="368" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <polygon class="dia" points="280,368 390,400 280,432 170,400"></polygon>
+  <text x="280" y="404" text-anchor="middle">ttl is zero?</text>
+
+  <text class="lbl" x="396" y="392">yes</text>
+  <line x1="390" y1="400" x2="426" y2="400" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="430" y="384" width="170" height="32" rx="4"></rect>
+  <text x="515" y="405" text-anchor="middle">never cache it</text>
+
+  <text class="lbl" x="252" y="452">no</text>
+  <line x1="280" y1="432" x2="280" y2="452" stroke="#1b1b1b" marker-end="url(#arr)"></line>
+  <rect class="box" x="170" y="452" width="220" height="32" rx="4"></rect>
+  <text x="280" y="473" text-anchor="middle">expiresAt = now + ttl &rarr; cached</text>
+</svg>
+
+<div class="callout">
+  <span class="tag">Read it like this</span>
+  Every <code>get</code> on a miss becomes a fiber that other callers can join. Whether that fiber&rsquo;s
+  Exit is kept &mdash; and for how long &mdash; is decided <em>after</em> it completes, from its Exit. That is the
+  whole module in one loop.
+</div>
+
+<h2>Gotchas that bite</h2>
+<ul>
+  <li><strong>Failures are values.</strong> One failing <code>get</code> means the key keeps failing until TTL,
+      invalidation, or refresh. Short failure TTL via <code>makeWith</code> is the idiomatic fix.</li>
+  <li><strong><code>refresh</code> doesn&rsquo;t block readers on the new value.</strong> In-flight <code>get</code>s
+      keep awaiting the <em>old</em> entry; the new entry replaces it only when the lookup finishes.</li>
+  <li><strong>Shared references.</strong> Cached values are handed to every caller by reference &mdash; mutating one
+      mutates it for all.</li>
+  <li><strong><code>size</code> lies about validity.</strong> Expired-but-unread entries are still counted;
+      <code>keys</code>/<code>entries</code> silently delete them when they run.</li>
+  <li><strong><code>getOption</code> can fail.</strong> It never <em>triggers</em> a lookup, but if the existing
+      entry failed, it reproduces that error.</li>
+  <li><strong>Zero TTL = no entry.</strong> A policy returning zero drops the result instead of storing it &mdash;
+      useful for &ldquo;don&rsquo;t cache&rdquo; rules.</li>
+</ul>
+
+<h2>Glossary</h2>
+<dl class="glossary">
+  <dt>Entry</dt><dd>What a cache actually stores: the lookup&rsquo;s fiber, an awaiter count, and an optional <code>expiresAt</code> timestamp. Not a plain value.</dd>
+  <dt>Lookup</dt><dd>Your <code>(key) => Effect<A, E, R></code>. Called on a miss, an expiry, a refresh, or after invalidation.</dd>
+  <dt>Single-flight</dt><dd>One lookup execution for many concurrent callers; the others await the same Entry fiber instead of starting their own.</dd>
+  <dt>Exit</dt><dd>Effect&rsquo;s success-or-failure result. Cache stores the whole Exit &mdash; success <em>and</em> failure &mdash; and <code>timeToLive</code> can branch on it.</dd>
+  <dt>TTL</dt><dd>Time-to-live: how long an entry stays valid. Fixed (<code>make</code>) or computed per exit and key (<code>makeWith</code>).</dd>
+  <dt>Capacity</dt><dd>Maximum entries. Overflow evicts the oldest first; a hit re-inserts the entry at the end, so reads count as &ldquo;use&rdquo;.</dd>
+  <dt>requireServicesAt</dt><dd>Option deciding when the lookup&rsquo;s services (<code>R</code>) are resolved: at construction (default) or at each lookup.</dd>
+  <dt>MutableHashMap</dt><dd>The backing store: insertion-ordered, mutable, structural-equality keys &mdash; that ordering is what makes eviction predictable.</dd>
+</dl>
+
+<div class="ask-teacher">
+  <span class="tag">Ask your teacher</span>
+  Stuck on a row of this table, or want the lesson&rsquo;s guarantees restated against your actual use case?
+  Ask the agent &mdash; the <a href="../lessons/0001-what-a-cache-guarantees.html">lesson</a> below has an
+  &ldquo;Ask your teacher&rdquo; section, and any session in this workspace can answer follow-ups.
+</div>
+
+<div class="nav-row">
+  <span><a href="../lessons/0001-what-a-cache-guarantees.html">&larr; lesson 0001</a></span>
+  <span class="spacer"></span>
+  <span><a href="../MISSION.md">mission</a> &middot; <a href="../RESOURCES.md">resources</a></span>
+</div>
+
+</body>
+</html>

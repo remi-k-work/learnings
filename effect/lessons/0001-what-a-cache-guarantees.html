@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0001 · What a Cache guarantees that a Map in a Ref doesn't — Effect's Cache</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+
+<p class="course">Effect&rsquo;s Cache &mdash; from the mission, one sitting at a time</p>
+<p class="lesson-no">Lesson 0001 &middot; run it, then read it</p>
+<h1>What a Cache guarantees that a <code>Map</code> in a <code>Ref</code> doesn&rsquo;t</h1>
+<p class="subtitle">Single-flight lookups, failure-aware entries, and bounded growth &mdash; and the one thing Cache can never do for you.</p>
+
+<div class="meta-row">
+  <span>Time: ~15 min hands-on + 5 min quiz</span>
+  <span>Needs: Node + <code>npx tsx</code> from the repo root</span>
+  <span>Effect version: 4.2.0</span>
+</div>
+
+<p>Your mission: <em>&ldquo;server functions and data fetching repeat expensive work across requests.&rdquo;</em>
+This lesson attacks exactly that &mdash; and by the end you should be able to say, in your own words,
+what <code>Cache</code> guarantees that your usual <code>Map</code>-in-a-<code>Ref</code> doesn&rsquo;t
+(<a href="../MISSION.md">MISSION.md</a>, success criterion&nbsp;1&ndash;2).</p>
+
+<h2><span class="h2-num">1</span>The trap you already know</h2>
+
+<p>You&rsquo;ve written this a hundred times in React/server code:</p>
+
+<ul>
+  <li>Three requests for user <code>42</code> arrive <em>at the same moment</em>.</li>
+  <li>Your check-then-fill logic races: all three checks miss, all three hit the database.</li>
+  <li>Your <code>Map</code> now holds three objects for one row &mdash; and grows forever.</li>
+</ul>
+
+<p>A <code>Map</code> in a <code>Ref</code> gives you <strong>memoisation</strong>. It does not give you
+<strong>single-flight</strong> (one lookup, many waiters), <strong>expiry</strong>, or <strong>boundedness</strong>.
+Effect&rsquo;s <code>Cache</code> is a store whose entries are <em>in-flight lookups</em> &mdash; that one design
+choice is where all three guarantees come from.</p>
+
+<h2><span class="h2-num">2</span>What a Cache actually stores</h2>
+
+<p>An entry in a <code>Cache</code> is not a value. It&rsquo;s an <strong><code>Entry</code>: the lookup&rsquo;s
+fiber plus an optional <code>expiresAt</code> timestamp</strong>
+(<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts">Cache.ts</a>,
+<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L145-L150">Entry interface</a>).
+When <code>Cache.get</code> misses, it forks your lookup into a fiber, puts that <code>Entry</code> in the map,
+and every other caller for the same key <em>awaits the same fiber</em>
+(<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L430-L474">get</a>,
+<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L476-L508">EntryImpl</a>).
+Four guarantees fall out of that:</p>
+
+<div class="callout">
+  <span class="tag">Guarantee 1 &mdash; single-flight</span>
+  Concurrent misses for the same key run the lookup <strong>once</strong>; the other callers join its fiber
+  and share its result (<em>by reference</em> &mdash; same object, not a copy).
+</div>
+
+<div class="callout">
+  <span class="tag">Guarantee 2 &mdash; failures are entries too</span>
+  The cache stores the lookup&rsquo;s <strong>Exit</strong>, not just successes. A failed lookup fails again on
+  the next <code>get</code> until the entry expires, is invalidated, or is refreshed
+  (<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L334-L342">get docs</a>).
+</div>
+
+<div class="callout">
+  <span class="tag">Guarantee 3 &mdash; bounded</span>
+  <code>capacity</code> evicts the oldest entries; a <em>read refreshes recency</em> (a hit re-inserts the entry
+  at the end), so hot keys survive and cold keys leave
+  (<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L436-L445">get</a>,
+  <a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L524-L533">checkCapacity</a>).
+</div>
+
+<div class="callout">
+  <span class="tag">Guarantee 4 &mdash; expiry from the result</span>
+  <code>timeToLive</code> can be a fixed duration <em>or</em> a function of the lookup&rsquo;s Exit &mdash; e.g.
+  short TTL for failures, long for successes. A zero TTL means &ldquo;never cache this&rdquo;
+  (<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L198-L226">makeWith</a>).
+</div>
+
+<p>And one safety property you get for free because entries are fibers: if every waiter is interrupted,
+the lookup fiber is interrupted too and the entry is <em>removed</em>, not cached
+(<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts#L496-L505">EntryImpl.await</a>).
+An interrupted lookup never poisons the cache.</p>
+
+<h2><span class="h2-num">3</span>The lab: <code>Map</code> in a <code>Ref</code> vs <code>Cache</code></h2>
+
+<p>Same shape, two stores. The lab file lives at
+<code>effect/lessons/snippets/0001-cache-vs-map.ts</code> &mdash; run it exactly as written:</p>
+
+<div class="run-cmd"><span class="p">PS></span> npx tsx effect/lessons/snippets/0001-cache-vs-map.ts</div>
+
+<pre><code>import { Cache, Effect, Ref } from "effect"
+
+// Pretend this hits a database: it is slow, and it logs every time it runs.
+let lookups = 0
+const fetchUser = (id: string) =>
+  Effect.gen(function* () {
+    lookups++
+    console.log(`  -> DB lookup for user ${id} (call #${lookups})`)
+    yield* Effect.sleep("200 millis")
+    return { id, name: `user-${id}` }
+  })
+
+type User = { id: string; name: string }
+
+// ---- Part 1: the "Map in a Ref" version -----------------------------------
+const withRefMap = Effect.gen(function* () {
+  const store = yield* Ref.make(new Map<string, User>())
+
+  const getUser = (id: string) =>
+    Effect.gen(function* () {
+      const map = yield* Ref.get(store)
+      const hit = map.get(id)
+      if (hit !== undefined) return hit
+      const user = yield* fetchUser(id)
+      yield* Ref.update(store, (m) => new Map(m).set(id, user))
+      return user
+    })
+
+  const first = yield* Effect.all([getUser("42"), getUser("42"), getUser("42")], {
+    concurrency: "unbounded"
+  })
+  const again = yield* Effect.all([getUser("42"), getUser("42")], {
+    concurrency: "unbounded"
+  })
+  return { first, again, lookups }
+})
+
+// ---- Part 2: the Cache version ----------------------------------------------
+const withCache = Effect.gen(function* () {
+  const cache = yield* Cache.make({
+    capacity: 100,
+    lookup: (id: string) => fetchUser(id)
+  })
+
+  const first = yield* Effect.all(
+    [Cache.get(cache, "42"), Cache.get(cache, "42"), Cache.get(cache, "42")],
+    { concurrency: "unbounded" }
+  )
+  const again = yield* Effect.all(
+    [Cache.get(cache, "42"), Cache.get(cache, "42")],
+    { concurrency: "unbounded" }
+  )
+  return { first, again, lookups }
+})
+
+const program = Effect.gen(function* () {
+  console.log("Part 1: Map in a Ref")
+  const refResult = yield* withRefMap
+  console.log(`  DB lookups: ${refResult.lookups}`)
+  console.log(`  three concurrent calls share one object? ${
+    refResult.first[0] === refResult.first[1] && refResult.first[1] === refResult.first[2]
+  }`)
+
+  lookups = 0
+  console.log("\nPart 2: Cache")
+  const cacheResult = yield* withCache
+  console.log(`  DB lookups: ${cacheResult.lookups}`)
+  console.log(`  three concurrent calls share one object? ${
+    cacheResult.first[0] === cacheResult.first[1] && cacheResult.first[1] === cacheResult.first[2]
+  }`)
+  console.log(`  warm reads return the cached object? ${
+    cacheResult.again[0] === cacheResult.first[0]
+  }`)
+
+  return { refLookups: refResult.lookups, cacheLookups: cacheResult.lookups }
+})
+
+Effect.runPromise(program).then(
+  (result) => console.log("\nresult:", result),
+  (error) => console.error("error:", error)
+)</code></pre>
+
+<p class="code-caption"><strong>Expected output</strong> (verify yours matches &mdash; if it doesn&rsquo;t, ask your teacher before reading on):</p>
+<div class="output">Part 1: Map in a Ref
+  -> DB lookup for user 42 (call #1)
+  -> DB lookup for user 42 (call #2)
+  -> DB lookup for user 42 (call #3)
+  DB lookups: 3
+  three concurrent calls share one object? false
+
+Part 2: Cache
+  -> DB lookup for user 42 (call #1)
+  DB lookups: 1
+  three concurrent calls share one object? true
+  warm reads return the cached object? true
+
+result: { refLookups: 3, cacheLookups: 1 }</div>
+
+<p><strong>Notice three things:</strong></p>
+<ul>
+  <li>Part&nbsp;2 fires the lookup <strong>once</strong> for three concurrent callers &mdash; that&rsquo;s
+      single-flight, straight from the shared <code>Entry</code> fiber.</li>
+  <li>Everyone gets the <strong>same object</strong> (<code>=== true</code>) &mdash; no duplicate work, no duplicate rows to keep consistent.</li>
+  <li>The warm reads after that cost <strong>zero</strong> lookups: the entry is already resolved and its fiber just returns.</li>
+</ul>
+
+<h3>Stretch (2 min, optional)</h3>
+<p>In Part&nbsp;2, set <code>capacity: 1</code> and add one more <code>Cache.get(cache, "43")</code> before the warm
+reads. Predict the final <code>cacheLookups</code>, run, and compare. (Verified answer: <strong>3</strong> &mdash;
+one for the trio, one for <code>43</code> which evicts <code>42</code>, one more when <code>42</code> is
+requested again. That&rsquo;s guarantee&nbsp;3 in action.)</p>
+
+<h2><span class="h2-num">4</span>Side by side</h2>
+
+<table>
+  <thead><tr><th>Property</th><th><code>Map</code> in a <code>Ref</code></th><th><code>Cache</code></th></tr></thead>
+  <tbody>
+    <tr><td>Concurrent miss, same key</td><td class="no">Runs the lookup once per caller</td><td class="yes">Runs it once; others await the same fiber</td></tr>
+    <tr><td>Result identity</td><td class="no">One object per caller</td><td class="yes">One shared object for every caller</td></tr>
+    <tr><td>Failed lookups</td><td>Your choice (usually retried next call)</td><td>Cached as failures until expiry/invalidate/refresh</td></tr>
+    <tr><td>Expiry</td><td class="no">None unless you build it</td><td class="yes"><code>timeToLive</code>, fixed or Exit-aware</td></tr>
+    <tr><td>Bounded memory</td><td class="no">Grows with the key space</td><td class="yes"><code>capacity</code>, oldest-first eviction</td></tr>
+    <tr><td>Read keeps an entry warm</td><td class="no">n/a</td><td class="yes">Hits refresh recency</td></tr>
+    <tr><td>Interrupted lookup</td><td class="no">Poisoned by whatever your code does</td><td class="yes">Entry removed, nothing cached</td></tr>
+  </tbody>
+</table>
+
+<p>The <a href="../reference/cache-cheat-sheet.html">Cache cheat sheet</a> compresses all of this onto one
+page &mdash; API table, entry lifecycle, gotchas. Keep it open while you code.</p>
+
+<h2><span class="h2-num">5</span>Retrieval quiz</h2>
+
+<p>No peeking at section 2. Answer from memory &mdash; that&rsquo;s the part that builds retention.</p>
+
+<div class="quiz" data-quiz></div>
+<script type="application/json" data-quiz-data>
+{
+  "questions": [
+    {
+      "q": "Three concurrent Cache.get calls miss the same key. How many times does the lookup run?",
+      "options": ["one lookup run each call", "one lookup shared by all", "one lookup per fiber run", "one lookup per cache get"],
+      "answer": 1,
+      "why": "The first miss forks the lookup into an Entry fiber stored in the map; the other callers await that same fiber, so the lookup body runs once and all three join its result."
+    },
+    {
+      "q": "A failed lookup's Exit is now cached. What does the next Cache.get return?",
+      "options": ["the same failure again", "a fresh success result", "an empty cached option", "one more retry attempt"],
+      "answer": 0,
+      "why": "Entries store the lookup's whole Exit, failures included — the key keeps failing until it expires, is invalidated, or is refreshed. If you want failures to retry, invalidate the key or give failures a short TTL via Cache.makeWith."
+    },
+    {
+      "q": "The cache is at capacity and a new key is added. What happens?",
+      "options": ["the newest entry leaves first", "the oldest entry leaves first", "all entries get refreshed now", "the entire cache gets cleared"],
+      "answer": 1,
+      "why": "Entries sit in insertion order; a read re-inserts the entry at the end (recency), and eviction drops from the front — so the oldest untouched key is the one that goes."
+    },
+    {
+      "q": "When would you NOT reach for Cache?",
+      "options": ["repeating one expensive lookup", "deduping concurrent key misses", "caching results across servers", "entries expiring after minutes"],
+      "answer": 2,
+      "why": "A Cache lives in one runtime's memory; it cannot coordinate between processes or server instances. For cross-instance sharing use an external store (Redis or your platform's cache); for per-request reuse a local Map in the request scope is enough."
+    }
+  ]
+}
+</script>
+<script src="../assets/quiz.js" defer></script>
+
+<h2><span class="h2-num">6</span>When you would NOT reach for Cache</h2>
+
+<p>Straight from mission criterion&nbsp;3 &mdash; and the honest list is short:</p>
+<ul>
+  <li><strong>Sharing across servers or processes.</strong> <code>Cache</code> is one runtime&rsquo;s memory.
+      Instance&nbsp;A&rsquo;s hit does nothing for instance&nbsp;B. Use an external cache for that, cache.</li>
+  <li><strong>Reuse within a single request.</strong> No cross-request sharing needed? A plain <code>Map</code>
+      inside the request scope is simpler and dies with the request.</li>
+  <li><strong>Unbounded, attacker-controlled key spaces</strong> (every query string, every raw user id) &mdash;
+      <code>capacity</code> bounds <em>entries</em>, not your lookups&rsquo; cardinality; validate keys first.</li>
+  <li><strong>When a failed lookup should retry immediately</strong> and you can&rsquo;t express that with a
+      short failure TTL or an invalidate.</li>
+</ul>
+<p>Two neighbours worth knowing exist for adjacent jobs: <code>Cache</code> for a single lookup;
+<code>RequestResolver.withCache</code> when you need batched key&rarr;value resolution
+(<a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/RequestResolver.ts">RequestResolver.ts</a>).
+Everything else &mdash; TTL policies, invalidation, refresh, entry inspection &mdash; comes next session.</p>
+
+<div class="ask-teacher">
+  <span class="tag">Ask your teacher</span>
+  I&rsquo;m your agent &mdash; ask me anything on this lesson: why the fiber is forked instead of
+  parked, what <code>requireServicesAt</code> does to the <code>R</code> channel, whether <code>Cache</code> is
+  right for <em>your</em> server-function shape, or anything in the cheat sheet that reads oddly.
+</div>
+
+<h2><span class="h2-num">7</span>Before you close the laptop</h2>
+<p>Say the single-flight guarantee out loud in your own words, without looking:
+<em>&ldquo;when concurrent gets miss the same key, &hellip;&rdquo;</em>. If you can finish that sentence and name
+one thing a <code>Map</code>-in-a-<code>Ref</code> doesn&rsquo;t give you, criterion&nbsp;1 and&nbsp;2 of your
+mission are met for today. Next session: the entry lifecycle &mdash; TTL policies, invalidation,
+<code>refresh</code>, and what readers see while a refresh is in flight.</p>
+
+<div class="nav-row">
+  <span><a href="../../index.html">&larr; start of course</a></span>
+  <span class="spacer"></span>
+  <span>next: <a href="../reference/cache-cheat-sheet.html">cheat sheet</a> (read now) &middot; lesson 0002 (next session)</span>
+</div>
+
+<div class="refs">
+  <h2>References</h2>
+  <ul>
+    <li><a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts">packages/effect/src/Cache.ts</a> &mdash;
+      this lesson&rsquo;s source of truth, read from the local clone
+      (<span class="src">.repos/effect</span>, pinned at
+      <a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/packages/effect/src/Cache.ts">f649b6d</a>).
+      Every JSDoc example in it runs: the module is <code>import.meta.vitest</code>-annotated.</li>
+    <li><a href="https://github.com/Effect-TS/effect/blob/f649b6da1b3af16cf7b0d8dda21d2b54cd70d446/.agents/AGENTS.md">AGENTS.md</a> &mdash; house style for
+      writing Effect code; the same file is bundled inside <span class="src">node_modules/effect</span>
+      at the installed version (4.2.0).</li>
+    <li>Installed dependency checked: <code>effect@4.2.0</code> in <span class="src">learnings/node_modules</span>;
+      lab re-run and verified before publishing this lesson.</li>
+    <li>Community for judgement calls (&ldquo;is this idiomatic?&rdquo;): Effect Discord &mdash; see
+      <a href="../RESOURCES.md">RESOURCES.md</a>.</li>
+  </ul>
+</div>
+
+</body>
+</html>

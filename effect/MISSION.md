@@ -16,7 +16,7 @@ gives me beyond that — I want the tool, not the theory.
 - Prior knowledge: TypeScript and React are solid; Effect so far = copy-paste
   and agent-written code in this repo; never designed with Layers or Context,
   and never chose between Ref and SynchronizedRef deliberately.
-  (Confirm or correct this line in session 1 — it steers the lesson level.)
+  (Confirmed in session 1 — correct exactly as written; recorded in LR-0001.)
 
 ## Out of scope
 - The rest of the Effect library this session
