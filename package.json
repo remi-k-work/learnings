@@ -8,6 +8,6 @@
     "tsx": "^4.23.15"
   },
   "dependencies": {
-    "effect": "^4.2.0"
+    "effect": "^4.2.1"
   }
 }
