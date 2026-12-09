@@ -3,17 +3,17 @@
 @import url("https://fonts.googleapis.com/css2?family=Source+Code+Pro:ital,wght@0,400;0,600;1,400&family=Source+Sans+3:ital,wght@0,400;0,600;0,700;1,400&display=swap");
 
 :root {
-  --fg: #1a1a1a;
-  --muted: #555;
-  --bg: #bbbbbb;
-  --code-bg: #f6f8fa;
-  --border: #d9d9d9;
-  --accent: #0b6ef5;
-  --accent-soft: #eef3ff;
-  --success: #1e7a3c;
-  --success-soft: #eef7f0;
-  --warn: #b45309;
-  --warn-soft: #fff7e6;
+  --fg: #e5e7eb;
+  --muted: #9ca3af;
+  --bg: #0f172a;
+  --code-bg: #1e293b;
+  --border: #334155;
+  --accent: #60a5fa;
+  --accent-soft: #1e3a8a;
+  --success: #4ade80;
+  --success-soft: #064e3b;
+  --warn: #fbbf24;
+  --warn-soft: #451a03;
 }
 
 * {
@@ -152,7 +152,7 @@ pre code {
   border-radius: 8px;
   padding: 18px 22px;
   margin: 22px 0;
-  background: #fbfbfb;
+  background: var(--code-bg);
 }
 .quiz label {
   display: block;
@@ -170,7 +170,8 @@ pre code {
   cursor: pointer;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #fff;
+  background: var(--code-bg);
+  color: var(--fg);
 }
 .quiz button:hover {
   background: var(--code-bg);
@@ -187,8 +188,8 @@ pre code {
   border: 1px solid #d4eadf;
 }
 .feedback.bad {
-  background: #fdecea;
-  color: #9b2226;
+  background: var(--warn-soft);
+  color: var(--warn);
   border: 1px solid #f5c6c6;
 }
 
