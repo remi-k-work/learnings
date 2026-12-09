@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 1 — Your first Effect: lazy, typed, composable</title>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../reference/glossary.html">
+
+<main class="page">
+  <header>
+    <span class="tag">Lesson 1 of n</span>
+    <span class="tag">Effect FP Fundamentals</span>
+    <h1>Your first Effect: lazy, typed, composable</h1>
+    <p class="small">Tied to mission: <a href="../MISSION.md">Functional Programming Fundamentals in the Effect ecosystem</a></p>
+  </header>
+
+  <nav>
+    <strong>Course:</strong>
+    <a href="../index.html">all lessons</a> ·
+    <a href="../reference/">reference</a> ·
+    <a href="../MISSION.md">mission</a>
+  </nav>
+
+  <h2>What is an Effect?</h2>
+  <p>
+    An <code>Effect</code> is a <strong>lazy, typed description of a workflow</strong>. It does <em>not</em>
+    perform any work when you create it — it only says <em>what</em> should happen, so it can be run later.
+  </p>
+  <p>
+    In the local repo source (<code>.repos\effect\packages\effect\src\Effect.ts</code>), the type is declared as:
+  </p>
+  <pre><code>export interface Effect&lt;out A, out E = never, out R = never&gt; extends Pipeable, Inspectable { ... }</code></pre>
+  <p>
+    Read the three type parameters left to right:
+  </p>
+  <ul>
+    <li><strong><code>A</code> — success value.</code> The type of value produced on success.</strong></li>
+    <li><strong><code>E</code> — error.</strong> The type of error raised on failure (defaults to <code>never</code> = cannot fail).</li>
+    <li><strong><code>R</code> — context / requirements.</strong> Services the effect needs to run (defaults to <code>never</code> = needs nothing).</li>
+  </ul>
+  <p class="small sidenote">Read straight from the repo. The repo is the source of truth for this course; external docs may describe older versions.</p>
+
+  <div class="callout">
+    <strong>Key insight — effects are data, not actions.</strong>
+    Calling <code>Effect.succeed(42)</code> builds a value; nothing runs until you hand that value to a runner
+    like <code>Effect.runSync</code>. This is what makes effects composable, testable, and deferrable — a core
+    functional programming idea.
+  </div>
+
+  <h2>Building and running your first program</h2>
+  <pre><code>import { Effect } from "effect"
+
+// A successful effect: succeeds with the number 42, cannot fail, needs no context
+const program = Effect.succeed(42)
+
+// Type is inferred: Effect.Effect&lt;number, never, never&gt;
+console.log(program) // just a description — nothing has "run" yet
+
+// Run it: now the work happens
+const result = Effect.runSync(program) // => 42</code></pre>
+
+  <h2>Transforming values: Effect.map + pipe</h2>
+  <p>
+    Use <code>Effect.map</code> to transform the success value, and <code>.pipe()</code> (from
+    <code>Pipeable</code>) to chain operations left-to-right instead of nesting calls.
+  </p>
+  <pre><code>import { Effect, pipe } from "effect"
+
+const doubled = Effect.succeed(21).pipe(
+  Effect.map((n) => n * 2)   // 21 → 42
+)
+
+Effect.runSync(doubled) // => 42</code></pre>
+
+  <h2>Sequencing dependent effects: Effect.flatMap</h2>
+  <p>
+    When the next step depends on the previous result, use <code>Effect.flatMap</code>. It returns a new
+    effect, keeping everything lazy and typed.
+  </p>
+  <pre><code>import { Effect } from "effect"
+
+const fetchUser = Effect.succeed({ id: 1, name: "Ada" })
+const fetchPosts = (userId: number) => Effect.succeed([{ userId, title: "Hello Effect" }])
+
+const program = fetchUser.pipe(
+  Effect.flatMap((user) => fetchPosts(user.id)),
+  Effect.map((posts) => posts.length)
+)
+
+Effect.runSync(program) // => 1</code></pre>
+
+  <div class="win">
+    <strong>Your win:</strong> you can now describe a typed, composable workflow with
+    <code>Effect.succeed</code>, <code>Effect.map</code>, <code>Effect.flatMap</code>, and <code>.pipe()</code>,
+    and run it with <code>Effect.runSync</code> — without <code>null</code>, <code>undefined</code>,
+    or <code>try/catch</code> leaking into the flow.
+  </div>
+
+  <h2>Try it locally</h2>
+  <p>
+    Effect 4.2.1 is installed in this workspace's <code>node_modules</code>, so you can run the example right
+    here. Save the snippet below as <code>first-effect.mjs</code> in the workspace root and run
+    <code>node first-effect.mjs</code>.
+  </p>
+  <pre><code>import { Effect } from "effect"
+
+const program = Effect.succeed(21).pipe(
+  Effect.map((n) => n * 2),
+  Effect.flatMap((n) => Effect.succeed(n + 1))
+)
+
+console.log(Effect.runSync(program)) // => 43</code></pre>
+
+  <div class="quiz">
+    <h3>Quick check</h3>
+    <form id="quiz1">
+      <p><strong>1.</strong> What does <code>Effect.succeed(42)</code> do when called?</p>
+      <label><input type="radio" name="q1" value="a"> Runs the work immediately and returns 42</label>
+      <label><input type="radio" name="q1" value="b"> Builds a lazy description that can be run later</label>
+      <label><input type="radio" name="q1" value="c"> Throws an error because effects need a context</label>
+
+      <p><strong>2.</strong> In <code>Effect&lt;A, E, R&gt;</code>, what is <code>E</code>?</p>
+      <label><input type="radio" name="q2" value="a"> The required services / context</label>
+      <label><input type="radio" name="q2" value="b"> The error type raised on failure</label>
+      <label><input type="radio" name="q2" value="c"> The success value produced</label>
+
+      <p><strong>3.</strong> Which combinator do you use when the next step depends on the previous result?</p>
+      <label><input type="radio" name="q3" value="a"> Effect.map</label>
+      <label><input type="radio" name="q3" value="b"> Effect.runSync</label>
+      <label><input type="radio" name="q3" value="c"> Effect.flatMap</label>
+
+      <button type="submit">Check answers</button>
+    </form>
+    <div id="feedback1" class="feedback"></div>
+  </div>
+
+  <h2>Next</h2>
+  <p>
+    In Lesson 2 we model missing values without <code>null</code>/<code>undefined</code>, using
+    <code>Option</code> (<code>Some</code> / <code>None</code>) — and we'll revisit <code>.pipe()</code> there too.
+    See <a href="../reference/">reference</a> for a compressed cheat sheet of what we've covered so far.
+  </p>
+
+  <hr>
+  <p class="small">
+    <strong>Primary source:</strong> <a href="../../.repos/effect/packages/effect/src/Effect.ts">Effect source — Effect.ts</a> (local repo) and the <a href="https://effect.website/docs/v4/api/effect">Effect v4 API reference</a>.
+  </p>
+  <p class="small">
+    <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your teacher and can clarify anything unclear. You can also bring questions to the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+  </p>
+</main>
+
+<script>
+document.getElementById("quiz1").addEventListener("submit", (e) => {
+  e.preventDefault()
+  const answers = { q1: "b", q2: "b", q3: "c" }
+  const form = new FormData(e.target)
+  let correct = 0
+  const total = Object.keys(answers).length
+  for (const [name, expected] of Object.entries(answers)) {
+    if (form.get(name) === expected) correct++
+  }
+  const fb = document.getElementById("feedback1")
+  fb.style.display = "block"
+  fb.className = "feedback " + (correct === total ? "ok" : "bad")
+  fb.textContent = correct === total
+    ? "All correct — you've grasped lazy descriptions, the Effect type parameters, and flatMap."
+    : `You got ${correct} of ${total}. Re-read the "Key insight" callout and the type-parameter list, then try again.`
+})
+</script>
+</html>

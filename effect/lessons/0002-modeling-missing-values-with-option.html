@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lesson 2 — Missing values, modeled with Option</title>
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../reference/glossary.html">
+
+<main class="page">
+  <header>
+    <span class="tag">Lesson 2 of n</span>
+    <span class="tag">Effect FP Fundamentals</span>
+    <h1>Missing values, modeled with Option</h1>
+    <p class="small">Tied to mission: <a href="../MISSION.md">Functional Programming Fundamentals in the Effect ecosystem</a></p>
+  </header>
+
+  <nav>
+    <strong>Course:</strong>
+    <a href="../index.html">all lessons</a> ·
+    <a href="../lessons/0001-your-first-effect.html">previous: your first Effect</a> ·
+    <a href="../reference/">reference</a> ·
+    <a href="../MISSION.md">mission</a>
+  </nav>
+
+  <h2>The problem with null and undefined</h2>
+  <p>
+    JavaScript lets any value quietly be <code>null</code> or <code>undefined</code>, so every caller must remember
+    to check. That is the source of <code>Cannot read property 'x' of null</code> and silent bugs at runtime.
+  </p>
+  <p>
+    Effect replaces that uncertainty with <strong><code>Option&lt;A&gt;</code></strong> — a value that is
+    <em>either</em> present (<code>Some&lt;A&gt;</code>) or absent (<code>None&lt;A&gt;</code>), and the type system
+    forces you to handle both cases.
+  </p>
+  <p>
+    From the repo source (<code>.repos\effect\packages\effect\src\Option.ts</code>):
+  </p>
+  <pre><code>export type Option&lt;A&gt; = None&lt;A&gt; | Some&lt;A&gt;</code></pre>
+  <ul>
+    <li><code>Some&lt;A&gt;</code> — a value is present; access it via <code>.value</code></li>
+    <li><code>None&lt;A&gt;</code> — the value is absent</li>
+  </ul>
+
+  <div class="callout">
+    <strong>Usage rule:</strong> Use <code>Option</code> for missing values. Avoid returning <code>null</code> or
+    <code>undefined</code> in Effect code; push absence into the type instead.
+  </div>
+
+  <h2>Constructing Options</h2>
+  <pre><code>import { Option } from "effect"
+
+const found = Option.some({ id: 1, name: "Ada" })   // Some&lt;{ id: number; name: string }&gt;
+const missing = Option.none()                         // None&lt;never&gt;</code></pre>
+
+  <h2>Reading the value safely — getOrElse</h2>
+  <p>
+    <code>Option.getOrElse</code> gives you a fallback when the value is absent. Both branches are handled, so the
+    result is a plain <code>A</code> — no <code>null</code> can leak out.
+  </p>
+  <pre><code>import { Option } from "effect"
+
+const username: Option&lt;string&gt; = Option.none()
+
+// Provide a default when absent
+const displayName = Option.getOrElse(username, () => "Guest")
+// => "Guest"
+
+const loggedIn = Option.some("Ada")
+Option.getOrElse(loggedIn, () => "Guest")
+// => "Ada"</code></pre>
+
+  <h2>Transforming the value — map + pipe</h2>
+  <p>
+    <code>Option.map</code> transforms the value <em>only if it is present</em>; <code>None</code> stays <code>None</code>.
+    Combine with <code>.pipe()</code> (from Lesson 1) to chain reads left-to-right.
+  </p>
+  <pre><code>import { Option, pipe } from "effect"
+
+const name: Option&lt;string&gt; = Option.some("ada lovelace")
+
+const greeting = pipe(
+  name,
+  Option.map((n) => n.charAt(0).toUpperCase() + n.slice(1)),
+  Option.map((n) => `Hello, ${n}`)
+)
+// => Some("Hello, Ada Lovelace")
+
+// None short-circuits: mapping over None yields None
+pipe(
+  Option.none(),
+  Option.map((n) => n.toUpperCase())
+)
+// => None</code></pre>
+
+  <h2>Chaining fallible lookups — flatMap</h2>
+  <p>
+    When the next step also returns an <code>Option</code> and depends on the current value, use
+    <code>Option.flatMap</code>. It composes optional steps without nesting <code>if (x != null)</code> checks.
+  </p>
+  <pre><code>import { Option, pipe } from "effect"
+
+interface User { id: number; profileId: number | null }
+interface Profile { profileId: number; bio: string }
+
+const users = new Map&lt;number, User&gt;([[1, { id: 1, profileId: 5 }]])
+const profiles = new Map&lt;number, Profile&gt;([[5, { profileId: 5, bio: "Loves functional programming" }]])
+
+const findUser = (id: number): Option&lt;User&gt; =>
+  users.has(id) ? Option.some(users.get(id)!) : Option.none()
+
+const findProfile = (profileId: number): Option&lt;Profile&gt; =>
+  profiles.has(profileId) ? Option.some(profiles.get(profileId)!) : Option.none()
+
+const bio = pipe(
+  findUser(1),
+  Option.flatMap((user) => findProfile(user.profileId)),
+  Option.map((profile) => profile.bio)
+)
+// => Some("Loves functional programming")</code></pre>
+
+  <div class="win">
+    <strong>Your win:</strong> you can now model missing values explicitly with <code>Option.some</code> /
+    <code>Option.none</code>, extract them safely with <code>Option.getOrElse</code>, transform with
+    <code>Option.map</code>, and chain optional lookups with <code>Option.flatMap</code> — all without
+    <code>null</code> or <code>undefined</code> leaking into your logic.
+  </div>
+
+  <h2>Try it locally</h2>
+  <p>
+    Effect 4.2.1 is installed in this workspace's <code>node_modules</code>. Save this as
+    <code>option-demo.mjs</code> and run <code>node option-demo.mjs</code>:
+  </p>
+  <pre><code>import { Option, pipe } from "effect"
+
+const lookup = (key: string): Option&lt;number&gt; =>
+  key === "a" ? Option.some(1) : Option.none()
+
+const result = pipe(
+  lookup("a"),
+  Option.map((n) => n * 10),
+  Option.getOrElse(() => 0)
+)
+
+console.log(result) // => 10
+
+const missing = pipe(
+  lookup("z"),
+  Option.map((n) => n * 10),
+  Option.getOrElse(() => 0)
+)
+
+console.log(missing) // => 0</code></pre>
+
+  <div class="quiz">
+    <h3>Quick check</h3>
+    <form id="quiz2">
+      <p><strong>1.</strong> What does <code>Option.map</code> do when the option is <code>None</code>?</p>
+      <label><input type="radio" name="q1" value="a"> Throws an error</label>
+      <label><input type="radio" name="q1" value="b"> Returns None unchanged</label>
+      <label><input type="radio" name="q1" value="c"> Returns Some(undefined)</label>
+
+      <p><strong>2.</strong> Which function extracts a value with a fallback when absent?</p>
+      <label><input type="radio" name="q2" value="a"> Option.map</label>
+      <label><input type="radio" name="q2" value="b"> Option.getOrElse</label>
+      <label><input type="radio" name="q2" value="c"> Option.flatMap</label>
+
+      <p><strong>3.</strong> Which combinator chains a step that itself returns an Option?</p>
+      <label><input type="radio" name="q3" value="a"> Option.map</label>
+      <label><input type="radio" name="q3" value="b"> Option.getOrElse</label>
+      <label><input type="radio" name="q3" value="c"> Option.flatMap</label>
+
+      <button type="submit">Check answers</button>
+    </form>
+    <div id="feedback2" class="feedback"></div>
+  </div>
+
+  <h2>Next</h2>
+  <p>
+    In Lesson 3 we model fallible operations with <code>Result</code> (<code>Success</code> / <code>Failure</code>) —
+    Effect v4's answer to <code>Either</code> — and we'll see how <code>Option</code> and <code>Result</code>
+    work together inside an <code>Effect</code>. See <a href="../reference/">reference</a> for the glossary.
+  </p>
+
+  <hr>
+  <p class="small">
+    <strong>Primary source:</strong> <a href="../../.repos/effect/packages/effect/src/Option.ts">Effect source — Option.ts</a> (local repo) and the <a href="https://effect.website/docs/v4/api/option">Effect v4 Option API reference</a>.
+  </p>
+  <p class="small">
+    <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your teacher and can clarify anything unclear. You can also bring questions to the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+  </p>
+</main>
+
+<script>
+document.getElementById("quiz2").addEventListener("submit", (e) => {
+  e.preventDefault()
+  const answers = { q1: "b", q2: "b", q3: "c" }
+  const form = new FormData(e.target)
+  let correct = 0
+  const total = Object.keys(answers).length
+  for (const [name, expected] of Object.entries(answers)) {
+    if (form.get(name) === expected) correct++
+  }
+  const fb = document.getElementById("feedback2")
+  fb.style.display = "block"
+  fb.className = "feedback " + (correct === total ? "ok" : "bad")
+  fb.textContent = correct === total
+    ? "All correct — None short-circuits map, getOrElse provides fallbacks, flatMap chains optional steps."
+    : `You got ${correct} of ${total}. Re-read the "Constructing", "getOrElse", and "flatMap" sections, then try again.`
+})
+</script>
+</html>

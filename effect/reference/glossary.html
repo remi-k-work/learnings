@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reference — Effect FP Glossary</title>
+<link rel="stylesheet" href="../assets/style.css">
+
+<main class="page">
+  <header>
+    <h1>Reference — Effect FP Glossary</h1>
+    <p class="small">Compressed cheat sheet of core terms. Linked from lessons; designed for quick review.</p>
+  </header>
+
+  <nav>
+    <a href="../lessons/">lessons</a> ·
+    <a href="../reference/">reference</a> ·
+    <a href="../MISSION.md">mission</a> ·
+    <a href="../NOTES.md">notes</a>
+  </nav>
+
+  <h2>Core types</h2>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;">
+    <thead>
+      <tr style="text-align:left;border-bottom:2px solid var(--border);">
+        <th style="padding:8px;width:30%;">Term</th>
+        <th style="padding:8px;width:40%;">Meaning</th>
+        <th style="padding:8px;">Repo source</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Effect&lt;A, E, R&gt;</code></td><td>Lazy, typed description of a workflow. <code>A</code> = success value, <code>E</code> = error type, <code>R</code> = required context/services.</td><td><code>packages/effect/src/Effect.ts</code></td></tr>
+      <tr><td><code>Option&lt;A&gt;</code></td><td>Models an optional value without <code>null</code>/<code>undefined</code>. Either <code>Some&lt;A&gt;</code> (value present) or <code>None&lt;A&gt;</code> (absent). Construct with <code>Option.some</code> / <code>Option.none</code>; extract with <code>Option.getOrElse</code>; transform with <code>Option.map</code>; chain with <code>Option.flatMap</code>.</td><td><code>packages/effect/src/Option.ts</code></td></tr>
+      <tr><td><code>Option&lt;A&gt;</code></td><td>Models an optional value without <code>null</code>/<code>undefined</code>. Either <code>Some&lt;A&gt;</code> (value present) or <code>None&lt;A&gt;</code> (absent).</td><td><code>packages/effect/src/Option.ts</code></td></tr>
+      <tr><td><code>Result&lt;A, E&gt;</code></td><td>Models a fallible operation. Either <code>Success&lt;A, E&gt;</code> or <code>Failure&lt;A, E&gt;</code>. Effect v4's answer to <code>Either</code>.</td><td><code>packages/effect/src/Result.ts</code></td></tr>
+      <tr><td><code>Exit&lt;A, E&gt;</code></td><td>Represents how an effect finished: <code>Success</code> or <code>Failure</code> (with a <code>Cause</code>). Returned by runners like <code>Effect.runPromiseExit</code>.</td><td><code>packages/effect/src/Exit.ts</code></td></tr>
+      <tr><td><code>Cause&lt;E&gt;</code></td><td>Structured description of why an effect failed: defects, errors, interrupts, or combinations.</td><td><code>packages/effect/src/Cause.ts</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>Composition &amp; runners</h2>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;">
+    <thead>
+      <tr style="text-align:left;border-bottom:2px solid var(--border);">
+        <th style="padding:8px;width:30%;">Term</th>
+        <th style="padding:8px;width:40%;">Meaning</th>
+        <th style="padding:8px;">Repo source</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Pipeable</code> / <code>.pipe()</code></td><td>Interface and method that passes a value through functions left-to-right: <code>value.pipe(f, g, h)</code> means <code>h(g(f(value)))</code>. Avoids nested calls.</td><td><code>packages/effect/src/Pipeable.ts</code></td></tr>
+      <tr><td><code>Effect.succeed</code></td><td>Builds an effect that succeeds with a given value.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.fail</code></td><td>Builds an effect that fails with a given error.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.map</code></td><td>Transforms the success value of an effect.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.flatMap</code></td><td>Chains an effect that depends on the previous success value.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.runSync</code></td><td>Runs a synchronous effect and returns its success value (throws on failure).</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.runPromise</code></td><td>Runs an effect and returns a <code>Promise</code> resolving to the success value.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Effect.gen</code></td><td>Generator-based syntax (<code>yield*</sup>) for writing effectful code imperatively, like async/await.</td><td><code>Effect.ts</code></td></tr>
+    </tbody>
+  </table>
+
+  <h2>Type-level concepts</h2>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;">
+    <thead>
+      <tr style="text-align:left;border-bottom:2px solid var(--border);">
+        <th style="padding:8px;width:30%;">Term</th>
+        <th style="padding:8px;width:40%;">Meaning</th>
+        <th style="padding:8px;">Repo source</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>HKT</code> / Higher-Kinded Types</td><td>Type-level encoding of container shapes (<code>Option&lt;A&gt;</code>, <code>Effect&lt;A,E,R&gt;</code>) so generic code can work across data types via <code>TypeLambda</code> and <code>Kind</code>.</td><td><code>packages/effect/src/HKT.ts</code></td></tr>
+      <tr><td>Laziness</td><td>Building an effect only describes work; running it (via a runner such as <code>runSync</code>) performs the work.</td><td>concept</td></tr>
+      <tr><td>Context / Dependency Injection</td><td>Services required by an effect are threaded through <code>R</code> and provided with <code>Context</code> and <code>Layer</code>, instead of being passed implicitly.</td><td><code>Context.ts</code>, <code>Layer.ts</code></td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout success">
+    <strong>Usage rule:</strong> Prefer <code>Option</code> for missing values and <code>Result</code> for fallible operations. Avoid <code>null</code>, <code>undefined</code>, and <code>try/catch</code> in Effect code.
+  </div>
+
+  <hr>
+  <p class="small">
+    Source of truth: local repo <code>.repos\effect\packages\effect\src</code> (Effect 4.2.1). See also <a href="https://effect.website/docs/v4/api/effect">Effect v4 API reference</a>.
+  </p>
+  <p class="small"><strong>Ask me</strong> follow-up questions about any term here — I'm your teacher.</p>
+</main>
