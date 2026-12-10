@@ -32,8 +32,8 @@ body {
     sans-serif;
   color: var(--fg);
   background: var(--bg);
-  line-height: 1.6;
-  font-size: 16px;
+  line-height: 1.75;
+  font-size: 18px;
 }
 
 /* Layout: wide main content with a thin right margin for sidenotes (Tufte-ish) */
@@ -103,7 +103,7 @@ pre {
   margin: 16px 0;
   font-family:
     "Source Code Pro", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.5;
 }
 code {

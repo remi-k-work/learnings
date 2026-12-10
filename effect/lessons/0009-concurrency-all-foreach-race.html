@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 9 — Concurrency: Effect.all, Effect.forEach, Effect.race, forkIn</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 9 — Beyond fundamentals</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Concurrency: Effect.all, Effect.forEach, Effect.race, forkIn</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0008-scoped-resources-acquireRelease-scope.html"
+        >previous: Scoped resources</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>Surprise: Effect runs sequentially by default</h2>
+    <p>
+      Unlike <code>Promise.all</code>, which fires everything off immediately,
+      Effect does <strong>not</strong> run effects concurrently unless you ask
+      it to. Building <code>Effect.all(...)</code> only describes the work —
+      when you run it, the effects start one at a time, in order.
+    </p>
+    <p>
+      Concurrency is an explicit choice you make with the
+      <code>concurrency</code> option. This keeps effect programs predictable
+      and composable: you can describe work sequentially, then decide at the
+      call site how much parallelism to use.
+    </p>
+
+    <h2>1. Effect.all — run many effects, collect results</h2>
+    <p>
+      <code>Effect.all(effects, options?)</code> combines an array, iterable, or
+      record of effects into one effect whose success value mirrors the input
+      shape. Options: <code>concurrency</code> (<code>number</code> or
+      <code>"unbounded"</code>), <code>discard</code>, and
+      <code>mode: "default" | "result"</code>.
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+// Each effect sleeps a different amount, then returns its id.
+// By default they run one at a time — sequential.
+const sequential = Effect.all([
+  Effect.gen(function* () {
+    yield* Effect.sleep("50 millis")
+    return "a"
+  }),
+  Effect.gen(function* () {
+    yield* Effect.sleep("30 millis")
+    return "b"
+  }),
+])
+
+// Same work, but up to 2 at a time.
+const concurrent = Effect.all(
+  [
+    Effect.gen(function* () {
+      yield* Effect.sleep("50 millis")
+      return "a"
+    }),
+    Effect.gen(function* () {
+      yield* Effect.sleep("30 millis")
+      return "b"
+    }),
+  ],
+  { concurrency: 2 }
+)
+
+// mode: "result" never fails — collects Success/Failure as Result values.
+const neverFails = Effect.all(
+  [Effect.succeed(1), Effect.fail("boom")],
+  { mode: "result" }
+)</code></pre>
+    <div class="callout">
+      <strong>Fail-fast by default.</strong> If any effect fails,
+      <code>Effect.all</code> interrupts the fibers that have started and waits
+      for their finalizers. Effects not yet started are skipped.
+      <code>mode: "result"</code> turns off fail-fast so you can inspect every
+      outcome as a <code>Result</code>.
+    </div>
+
+    <h2>2. Effect.forEach — map an iterable with an effectful function</h2>
+    <p>
+      <code>Effect.forEach(iterable, f, options?)</code> applies an effectful
+      function to each element and collects results in an array, preserving
+      element order. It shares the same <code>concurrency</code> and
+      <code>discard</code> options as <code>Effect.all</code>, and is also
+      sequential by default.
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const ids = [1, 2, 3, 4, 5]
+
+// Sequential: fetch one after another, results in order.
+const sequential = Effect.forEach(ids, (id) =>
+  Effect.gen(function* () {
+    yield* Effect.sleep("20 millis")
+    return id * 10
+  })
+)
+
+// Concurrent: up to 3 in flight.
+const concurrent = Effect.forEach(
+  ids,
+  (id) => Effect.gen(function* () {
+    yield* Effect.sleep("20 millis")
+    return id * 10
+  }),
+  { concurrency: 3 }
+)
+</code></pre>
+
+    <h2>3. Effect.race — first to complete wins</h2>
+    <p>
+      <code>Effect.race(self, that)</code> runs two effects concurrently and
+      returns the result of whichever completes first — whether it succeeds or
+      fails. The loser is interrupted and Effect waits for its finalizers.
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const fast = Effect.gen(function* () {
+  yield* Effect.sleep("10 millis")
+  return "fast"
+})
+
+const slow = Effect.gen(function* () {
+  yield* Effect.sleep("200 millis")
+  return "slow"
+})
+
+// "fast" wins; slow is interrupted.
+const winner = Effect.race(fast, slow)
+</code></pre>
+    <div class="callout">
+      <strong>Tip:</strong> Use <code>Effect.race</code> for timeouts — race your
+      work against <code>Effect.sleep(timeout)</code>. See also
+      <code>Effect.timeout</code> and <code>Effect.timeoutFail</code>, built on
+      the same idea.
+    </div>
+
+    <h2>4. forkIn — fire-and-forget inside a Scope</h2>
+    <p>
+      <code>Effect.forkIn(self, scope)</code> forks an effect into a fiber owned
+      by a <code>Scope</code>. The fiber runs concurrently, and when the scope
+      closes (success, failure, or interruption) the fiber is interrupted and
+      waited on. This ties directly to Lesson 8's scoped resources.
+    </p>
+    <pre><code>import { Effect, Fiber } from "effect"
+
+const program = Effect.gen(function* () {
+  const scope = yield* Effect.scope
+
+  // Fork a long-running job into the scope; it does not block us.
+  const fiber = yield* Effect.forkIn(
+    Effect.gen(function* () {
+      yield* Effect.sleep("100 millis")
+      console.log("background job done")
+    }),
+    scope
+  )
+
+  console.log("main work continues...")
+
+  // Optionally wait for the forked fiber's result.
+  const result = yield* Fiber.join(fiber)
+  console.log("fiber result:", result)
+
+  // Or cancel it early:
+  // yield* Fiber.interrupt(fiber)
+})
+</code></pre>
+    <div class="callout">
+      <strong>Key idea:</strong> <code>forkIn</code> is structured concurrency —
+      a scope owns its fibers, so nothing leaks when the scope closes.
+      <code>Fiber.join</code> awaits a fiber's result; <code>Fiber.interrupt</code>
+      cancels it.
+    </div>
+
+    <div class="win">
+      <strong>Your win:</strong> you can now run multiple effects together,
+      choose sequential or concurrent execution with
+      <code>concurrency</code>, race effects against each other, and fire
+      background jobs inside a <code>Scope</code> with
+      <code>forkIn</code> — all with structured, predictable lifetimes.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save this as
+      <code>concurrency-demo.mjs</code> and run
+      <code>node concurrency-demo.mjs</code>:
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const task = (id: string, ms: number) =>
+  Effect.gen(function* () {
+    yield* Effect.sleep(ms)
+    console.log(`${id} finished after ${ms}ms`)
+    return id
+  })
+
+// Default: sequential — "a" (100ms), then "b" (50ms) => ~150ms total.
+const sequential = Effect.all([task("a", 100), task("b", 50)])
+
+// Concurrent: both start together => ~100ms total.
+const concurrent = Effect.all(
+  [task("a", 100), task("b", 50)],
+  { concurrency: "unbounded" }
+)
+
+console.time("sequential")
+await Effect.runPromise(sequential)
+console.timeEnd("sequential")
+
+console.time("concurrent")
+await Effect.runPromise(concurrent)
+console.timeEnd("concurrent")
+</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz9">
+        <p>
+          <strong>1.</strong> By default, does
+          <code>Effect.all</code> run its effects concurrently?
+        </p>
+        <label
+          ><input type="radio" name="q1" value="a" /> Yes, like <code>Promise.all</code></label
+        >
+        <label
+          ><input type="radio" name="q1" value="b" /> No — sequential unless you pass <code>concurrency</code></label
+        >
+        <label><input type="radio" name="q1" value="c" /> Only if the effects are independent</label
+        >
+
+        <p>
+          <strong>2.</strong> What does <code>mode: "result"</code> do in
+          <code>Effect.all</code>?
+        </p>
+        <label
+          ><input type="radio" name="q2" value="a" /> Makes everything run sequentially</label
+        >
+        <label
+          ><input type="radio" name="q2" value="b" /> Collects every outcome as a Result; never fails fast</label
+        >
+        <label
+          ><input type="radio" name="q2" value="c" /> Discards all results and returns void</label
+        >
+
+        <p>
+          <strong>3.</strong> What happens to the loser of
+          <code>Effect.race</code>?
+        </p>
+        <label
+          ><input type="radio" name="q3" value="a" /> Keeps running in the background</label
+        >
+        <label
+          ><input type="radio" name="q3" value="b" /> Is interrupted and its finalizers run</label
+        >
+        <label
+          ><input type="radio" name="q3" value="c" /> Its result is merged with the winner's</label
+        >
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback9" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      You now have lazy descriptions, <code>map</code>/<code>flatMap</code>,
+      <code>pipe()</code>, <code>Option</code>, <code>Result</code>, runners,
+      the error channel, <code>Effect.gen</code>, error recovery,
+      Context/Layer dependency injection, scoped resources, and concurrency.
+      That's a complete tour of Effect fundamentals and the patterns beyond them.
+    </p>
+    <p>
+      Would you like to wrap up the Effect mission and write your final
+      learning record? Or is there another Effect topic you'd like to explore
+      (e.g., Streams, scheduling, or the Effect CLI tooling)?
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Effect.ts"
+        >Effect source — Effect.ts</a
+      >
+      (<code>all</code> <strong>@category collecting</strong>,
+      <code>forEach</code> <strong>@category collecting</strong>,
+      <code>race</code> <strong>@category racing</strong>,
+      <code>forkIn</code> <strong>@category forking</strong>),
+      <a href="../../.repos/effect/packages/effect/src/Fiber.ts"
+        >Fiber source — Fiber.ts</a
+      >
+      (<code>join</code>, <code>interrupt</code>),
+      and the
+      <a href="https://effect.website/docs/v4/api/effect"
+        >Effect v4 Effect API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+  </main>
+
+  <script>
+    document.getElementById("quiz9").addEventListener("submit", (e) => {
+      e.preventDefault()
+      const answers = { q1: "b", q2: "b", q3: "b" }
+      const form = new FormData(e.target)
+      let correct = 0
+      const total = Object.keys(answers).length
+      for (const [name, expected] of Object.entries(answers)) {
+        if (form.get(name) === expected) correct++
+      }
+      const fb = document.getElementById("feedback9")
+      fb.style.display = "block"
+      fb.className = "feedback " + (correct === total ? "ok" : "bad")
+      fb.textContent =
+        correct === total
+          ? "All correct — Effect.all is sequential by default; mode: \"result\" collects every outcome as a Result; Effect.race interrupts the loser and runs its finalizers."
+          : `You got ${correct} of ${total}. Re-read the sections on Effect.all, Effect.race, and forkIn, then try again.`
+    })
+  </script>
+</html>

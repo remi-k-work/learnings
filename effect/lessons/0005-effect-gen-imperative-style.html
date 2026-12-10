@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 5 — Effect.gen: write effects imperatively</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 5 of n</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Effect.gen: write effects imperatively</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0004-running-effects-and-the-error-channel.html"
+        >previous: running effects &amp; the error channel</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>Beyond .pipe() chains</h2>
+    <p>
+      So far we've composed Effects with <code>.pipe()</code>, <code>Effect.map</code>,
+      and <code>Effect.flatMap</code>. That's pure and explicit, but long chains
+      can get hard to read — especially when many steps depend on each other.
+    </p>
+    <p>
+      Effect offers
+      <strong><code>Effect.gen</code></strong> — generator-based syntax that
+      lets you write effectful code imperatively, step by step, like
+      <code>async/await</code> — while staying pure, typed, and lazy.
+    </p>
+
+    <h2>How it works</h2>
+    <p>
+      <code>Effect.gen</code> takes a generator function. Inside it, you
+      <code>yield*</code> each effect in order. Each yielded value is unwrapped
+      automatically, so the next step can use it directly. The generator's
+      return value becomes the effect's success value.
+    </p>
+    <pre><code>import { Effect, pipe } from "effect"
+
+const program = Effect.gen(function* () {
+  const a = yield* Effect.succeed(10)   // a is number, not Effect<number>
+  const b = yield* Effect.succeed(a * 2) // b is 20
+  return b + 5                          // final success value: 25
+})
+
+Effect.runSync(program) // => 25</code></pre>
+    <p>
+      Notice there's no <code>.pipe()</code>, no <code>Effect.flatMap</code>,
+      and no nesting — just plain sequential code. Under the hood, Effect
+      desugars this into the same <code>flatMap</code> chains you already know.
+    </p>
+
+    <h2>Realistic example with Option and Result</h2>
+    <p>
+      You can <code>yield*</code> effects that produce
+      <code>Option</code> or <code>Result</code>, then work with those values
+      directly:
+    </p>
+    <pre><code>import { Effect, Option, Result, pipe } from "effect"
+
+interface User { id: number; name: string }
+interface Profile { bio: string }
+
+const findUser = (id: number): Effect.Effect<Option<User>, never, never> =>
+  Effect.succeed(id === 1 ? Option.some({ id: 1, name: "Ada" }) : Option.none())
+
+const findProfile = (user: User): Effect.Effect<Option<Profile>, never, never> =>
+  Effect.succeed(user.id === 1 ? Option.some({ bio: "Loves FP" }) : Option.none())
+
+const program = Effect.gen(function* () {
+  const maybeUser = yield* findUser(1)
+  const user = Option.getOrElse(maybeUser, () => {
+    throw new Error("user not found") // gen is synchronous-style; throw works here
+  })
+
+  const maybeProfile = yield* findProfile(user)
+  const profile = Option.getOrElse(maybeProfile, () => {
+    throw new Error("profile not found")
+  })
+
+  return profile.bio
+})
+
+Effect.runSync(program) // => "Loves FP"</code></pre>
+    <div class="callout">
+      <strong>Tip:</strong> Inside <code>Effect.gen</code>, ordinary
+      <code>throw</code> works for unexpected failures (it becomes a defect in
+      the Effect's error channel). For modeled failures you want to handle,
+      prefer returning a <code>Result</code> or <code>Option</code> and dealing
+      with it explicitly.
+    </div>
+
+    <h2>Error handling inside gen</h2>
+    <p>
+      Because <code>Effect.gen</code> looks like synchronous code, you can wrap
+      steps in <code>try/catch</code> to handle failures:
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const program = Effect.gen(function* () {
+  try {
+    const value = yield* Effect.fail("boom")
+    return value
+  } catch (error) {
+    return `recovered: ${error}` // => "recovered: boom"
+  }
+})
+
+Effect.runSync(program) // => "recovered: boom"</code></pre>
+    <div class="callout warn">
+      <strong>Caution:</strong> <code>try/catch</code> inside
+      <code>Effect.gen</code> catches thrown errors, but it does not turn a
+      failed Effect into a success value automatically — yield* still surfaces
+      the failure. Use <code>try/catch</code> for actual thrown exceptions,
+      and <code>Effect.catchTag</code> / <code>Effect.orElse</code> for modeled
+      Effect failures (covered later).
+    </div>
+
+    <h2>Why this still matters</h2>
+    <ul>
+      <li>
+        <strong>Lazy:</strong> <code>Effect.gen</code> only describes the
+        work — nothing runs until you call a runner
+        (<code>runSync</code>, <code>runPromise</code>, <code>runPromiseExit</code>).
+      </li>
+      <li>
+        <strong>Typed:</strong> TypeScript infers the success value, error
+        type, and context from what you <code>yield*</code> and return.
+      </li>
+      <li>
+        <strong>Composable:</strong> A <code>Effect.gen</code> block is itself
+        an <code>Effect</code>, so you can <code>yield*</code> it inside
+        another gen block or pipe it like any other effect.
+      </li>
+    </ul>
+
+    <div class="win">
+      <strong>Your win:</strong> you can now write multi-step effectful
+      programs with <code>Effect.gen</code> using familiar sequential syntax
+      (<code>yield*</code>), while keeping everything lazy, typed, and
+      composable — with <code>Option</code> and <code>Result</code> working
+      alongside it.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save this as
+      <code>gen-demo.mjs</code> and run
+      <code>node gen-demo.mjs</code>:
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const program = Effect.gen(function* () {
+  const a = yield* Effect.succeed(5)
+  const b = yield* Effect.succeed(a * 3)
+  return `result: ${b + 10}`
+})
+
+console.log(Effect.runSync(program)) // => "result: 25"</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz5">
+        <p>
+          <strong>1.</strong> What does <code>yield*</code> do inside
+          <code>Effect.gen</code>?
+        </p>
+        <label
+          ><input type="radio" name="q1" value="a" /> Runs the effect and unwraps its success value</label
+        >
+        <label><input type="radio" name="q1" value="b" /> Returns the effect unchanged /
+        >
+        <label><input type="radio" name="q1" value="c" /> Skips the effect / />
+
+        <p>
+          <strong>2.</strong> When does the code inside <code>Effect.gen</code>
+          actually run?
+        </p>
+        <label
+          ><input type="radio" name="q2" value="a" /> Immediately when gen is called</label
+        >
+        <label
+          ><input type="radio" name="q2" value="b" /> Only when a runner (runSync, runPromise, etc.) executes it
+        </label>
+        >
+        <label><input type="radio" name="q2" value="c" /> Never — gen only describes types /
+        >
+
+        <p>
+          <strong>3.</strong> What can you <code>yield*</code> inside
+          <code>Effect.gen</code>?
+        </p>
+        <label
+          ><input type="radio" name="q3" value="a" /> Only Effect.succeed</label
+        >
+        <label
+          ><input type="radio" name="q3" value="b" /> Any Effect, including ones producing Option or Result
+        </label>
+        >
+        <label><input type="radio" name="q3" value="c" /> Only plain values /
+        >
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback5" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      That completes the Effect fundamentals — lazy descriptions,
+      <code>Effect.flatMap</code> / <code>Effect.map</code>, <code>.pipe()</code>,
+      <code>Option</code>, <code>Result</code>, runners, the error channel,
+      and <code>Effect.gen</code>. If you'd like to keep going, we can cover
+      error recovery (<code>Effect.orElse</code>, <code>Effect.catchTag</code>)
+      next, or we can wrap up and write your final learning record. What would
+      you prefer?
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Effect.ts"
+        >Effect source — Effect.ts</a
+      >
+      (local repo) and the
+      <a href="https://effect.website/docs/v4/api/effect"
+        >Effect v4 Effect API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+  </main>
+
+  <script>
+    document.getElementById("quiz5").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const answers = { q1: "a", q2: "b", q3: "b" };
+      const form = new FormData(e.target);
+      let correct = 0;
+      const total = Object.keys(answers).length;
+      for (const [name, expected] of Object.entries(answers)) {
+        if (form.get(name) === expected) correct++;
+      }
+      const fb = document.getElementById("feedback5");
+      fb.style.display = "block";
+      fb.className = "feedback " + (correct === total ? "ok" : "bad");
+      fb.textContent =
+        correct === total
+          ? "All correct — yield* runs and unwraps, gen is lazy until a runner runs it, and you can yield* any Effect."
+          : `You got ${correct} of ${total}. Re-read the "How it works", "Error handling inside gen", and "Why this still matters" sections, then try again.`;
+    });
+  </script>
+</html>

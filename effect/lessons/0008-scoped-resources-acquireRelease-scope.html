@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 8 — Scoped resources: acquireRelease, Scope, scoped</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 8 — Beyond fundamentals</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Scoped resources: acquireRelease, Scope, scoped</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0007-context-and-layer-dependency-injection.html"
+        >previous: Context and Layer</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>Resources must be released — always</h2>
+    <p>
+      Some effects acquire a resource: open a database connection, start a
+      timer, create a temporary file, grab a lock. The resource must be
+      <em>released</em> when the work is done — and critically, also when the
+      effect <strong>fails</strong> or is <strong>interrupted</strong>.
+    </p>
+    <p>
+      Effect handles this with <strong>scoped resources</strong>. You describe
+      how to acquire a resource and how to release it, and Effect guarantees
+      the release runs exactly once, no matter how the effect exits.
+    </p>
+
+    <h2>1. acquireRelease — acquire, use, release</h2>
+    <p>
+      <code>Effect.acquireRelease(acquire, release)</code> runs the acquire
+      effect, hands you the resource, and guarantees the release effect runs
+      afterward. The release callback receives the resource <em>and</em> the
+      <code>Exit</code> (success, failure, or interruption), so your cleanup
+      can branch on how the effect ended.
+    </p>
+    <pre><code>import { Effect, pipe, Exit } from "effect"
+
+const acquireDb = Effect.sync(() => {
+  console.log("opening database connection")
+  return { connected: true }
+})
+
+const releaseDb = (db: { connected: boolean }, exit: Exit.Exit<unknown, unknown>) => {
+  console.log("closing database connection")
+  console.log("exit tag:", exit._tag) // "Success" | "Failure" | "Interrupt"
+  return Effect.sync(() => {})
+}
+
+const withDb = pipe(
+  Effect.acquireRelease(acquireDb, releaseDb),
+  Effect.flatMap((db) => Effect.succeed(`query result from ${JSON.stringify(db)}`))
+)
+
+Effect.runSync(withDb)
+// logs:
+// opening database connection
+// closing database connection
+// exit tag: Success
+// => "query result from {"connected":true}"</code></pre>
+    <div class="callout">
+      <strong>Why the Exit argument?</strong> If the effect is interrupted
+      (e.g., a timeout or fiber interruption), release still runs — so you
+      can distinguish graceful shutdown from a hard interrupt and clean up
+      accordingly.
+    </div>
+
+    <h2>2. scoped — run an effect inside a Scope</h2>
+    <p>
+      An effect that acquires a scoped resource needs the ambient
+      <code>Scope</code> in its <code>R</code> context. To run it, wrap it with
+      <code>Effect.scoped</code>, which opens a scope for the duration of the
+      effect and closes it (releasing all acquired resources) when the effect
+      completes — success, failure, or interruption.
+    </p>
+    <pre><code>import { Effect, pipe } from "effect"
+
+let log: Array<string> = []
+
+const resource = Effect.acquireRelease(
+  Effect.sync(() => { log.push("acquired"); return "resource" }),
+  (_resource) => Effect.sync(() => { log.push("released") })
+)
+
+const program = Effect.scoped(
+  Effect.gen(function* () {
+    const res = yield* resource // needs Scope in R
+    yield* Effect.sync(() => { log.push(`using ${res}`) })
+    return `done with ${res}`
+  })
+)
+// program: Effect<string, never> — Scope removed by scoped()
+
+Effect.runSync(program)
+// log == ["acquired", "using resource", "released"]
+// => "done with resource"</code></pre>
+    <p>
+      Notice the type: <code>resource</code> requires <code>Scope</code> in its
+      <code>R</code> channel, so it must run inside a scoped effect.
+      <code>Effect.scoped</code> removes that requirement, leaving a fully
+      runnable effect.
+    </p>
+
+    <h2>3. Failure still releases</h2>
+    <p>
+      If the effect fails while holding the resource, the release runs before
+      the error propagates:
+    </p>
+    <pre><code>import { Effect, pipe } from "effect"
+
+let log: Array<string> = []
+
+const failing = Effect.scoped(
+  Effect.gen(function* () {
+    const res = yield* Effect.acquireRelease(
+      Effect.sync(() => { log.push("acquired"); return res }),
+      (_res) => Effect.sync(() => { log.push("released") })
+    )
+    log.push("using resource")
+    yield* Effect.fail("boom")
+  })
+)
+
+Effect.runPromiseExit(failing).then((exit) => {
+  console.log("exit tag:", exit._tag) // => "Failure"
+  console.log(log) // => ["acquired", "using resource", "released"]
+})</code></pre>
+    <div class="callout warn">
+      <strong>Scope lifetime matters.</strong> Resources acquired inside a
+      scoped effect are released when <em>that</em> scope closes — not when
+      the outer program ends. Nest scopes carefully so resources live exactly
+      as long as you need them.
+    </div>
+
+    <h2>4. scope — access the Scope itself</h2>
+    <p>
+      Occasionally you need the <code>Scope</code> value directly (e.g., to add
+      a finalizer manually). <code>Effect.scope</code> provides it as the
+      success value:
+    </p>
+    <pre><code>import { Effect } from "effect"
+
+const withScope = Effect.gen(function* () {
+  const scope = yield* Effect.scope // Effect<Scope, never, Scope>
+  // add a finalizer, fork scoped fibers, etc.
+  return scope
+})</code></pre>
+    <p>
+      Most programs only need <code>acquireRelease</code> +
+      <code>scoped</code>; <code>Effect.scope</code> is for advanced lifetime
+      control.
+    </p>
+
+    <div class="callout">
+      <strong>Key idea:</strong> <code>Effect.acquireRelease</code> pairs an
+      acquisition with a guaranteed release that sees the Exit. Effects that
+      acquire scoped resources carry <code>Scope</code> in their
+      <code>R</code> channel. <code>Effect.scoped</code> opens a scope,
+      guarantees release on any exit, and removes the
+      <code>Scope</code> requirement.
+    </div>
+
+    <div class="win">
+      <strong>Your win:</strong> you can now acquire and release resources
+      (database connections, timers, file handles) with a typed guarantee
+      that cleanup runs on success, failure, <em>and</em> interruption — no
+      <code>try/finally</code> needed.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save this as
+      <code>scope-demo.mjs</code> and run
+      <code>node scope-demo.mjs</code>:
+    </p>
+    <pre><code>import { Effect, pipe, Exit } from "effect"
+
+let log: Array<string> = []
+
+const acquire = Effect.sync(() => {
+  log.push("open connection")
+  return { id: 1 }
+})
+
+const release = (_conn: { id: number }, exit: Exit.Exit<unknown, unknown>) => {
+  log.push(`close connection (exit: ${exit._tag})`)
+  return Effect.void
+}
+
+const program = Effect.scoped(
+  Effect.gen(function* () {
+    const conn = yield* Effect.acquireRelease(acquire, release)
+    log.push(`query on ${conn.id}`)
+    return "rows"
+  })
+)
+
+console.log(Effect.runSync(program))
+console.log(log)
+// => "rows"
+// => ["open connection", "query on 1", "close connection (exit: Success)"]</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz8">
+        <p>
+          <strong>1.</strong> What does the release callback of
+          <code>Effect.acquireRelease</code> receive?
+        </p>
+        <label
+          ><input type="radio" name="q1" value="a" /> Just the acquired resource</label
+        >
+        <label
+          ><input type="radio" name="q1" value="b" /> The resource and the Exit (success/failure/interrupt)</label
+        >
+        <label><input type="radio" name="q1" value="c" /> Only the error, if any</label
+        >
+
+        <p>
+          <strong>2.</strong> When does a scoped resource get released?
+        </p>
+        <label
+          ><input type="radio" name="q2" value="a" /> Only on success</label
+        >
+        <label
+          ><input type="radio" name="q2" value="b" /> When the surrounding scope closes — success, failure, or interruption</label
+        >
+        <label><input type="radio" name="q2" value="c" /> When the process exits</label
+        >
+
+        <p>
+          <strong>3.</strong> What does <code>Effect.scoped</code> do to the
+          effect's <code>R</code> channel?
+        </p>
+        <label
+          ><input type="radio" name="q3" value="a" /> Adds <code>Scope</code></label
+        >
+        <label
+          ><input type="radio" name="q3" value="b" /> Removes <code>Scope</code>, making the effect runnable</label
+        >
+        <label><input type="radio" name="q3" value="c" /> Replaces <code>Scope</code> with <code>never</code> in the error channel</label
+        >
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback8" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      You now have lazy descriptions, <code>map</code>/<code>flatMap</code>,
+      <code>pipe()</code>, <code>Option</code>, <code>Result</code>, runners,
+      the error channel, <code>Effect.gen</code>, error recovery, Context/Layer
+      dependency injection, and scoped resources. That's a complete tour of
+      Effect fundamentals and the most important patterns beyond them.
+    </p>
+    <p>
+      Would you like to wrap up the Effect mission and write your final
+      learning record? Or is there another Effect topic you'd like to
+      explore (e.g., Streams, scheduling, or the Effect CLI tooling)?
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Effect.ts"
+        >Effect source — Effect.ts</a
+      >
+      (local repo, <code>acquireRelease</code>, <code>scoped</code>, <code>scope</code> —
+      <strong>@category resource management</strong>) and the
+      <a href="https://effect.website/docs/v4/api/effect"
+        >Effect v4 Effect API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+  </main>
+
+  <script>
+    document.getElementById("quiz8").addEventListener("submit", (e) => {
+      e.preventDefault()
+      const answers = { q1: "b", q2: "b", q3: "b" }
+      const form = new FormData(e.target)
+      let correct = 0
+      const total = Object.keys(answers).length
+      for (const [name, expected] of Object.entries(answers)) {
+        if (form.get(name) === expected) correct++
+      }
+      const fb = document.getElementById("feedback8")
+      fb.style.display = "block"
+      fb.className = "feedback " + (correct === total ? "ok" : "bad")
+      fb.textContent =
+        correct === total
+          ? "All correct — release gets the resource and the Exit; scoped resources release when the scope closes on any exit; Effect.scoped removes Scope from R."
+          : `You got ${correct} of ${total}. Re-read "acquireRelease", "scoped", and "Failure still releases" sections, then try again.`
+    })
+  </script>
+</html>

@@ -74,6 +74,90 @@
           <code>Result</code> compose inside an <code>Effect</code>.
         </p>
       </li>
+      <li>
+        <strong
+          ><a href="lessons/0004-running-effects-and-the-error-channel.html"
+            >Lesson 4 — Running Effects and the error channel</a
+          ></strong
+        >
+        <p class="small">
+          <code>Effect.runSync</code>, <code>Effect.runPromise</code>,
+          <code>Effect.runPromiseExit</code>, the error channel
+          <code>E</code>, and how <code>Option</code> /
+          <code>Result</code> values flow through a running
+          <code>Effect</code>.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0005-effect-gen-imperative-style.html"
+            >Lesson 5 — Effect.gen: write effects imperatively</a
+          ></strong
+        >
+        <p class="small">
+          Generator-based syntax (<code>yield*</code>) for writing sequential
+          effectful code like async/await — still lazy, typed, and composable,
+          with Option and Result working alongside.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0006-error-recovery-orElse-catchTag-retry.html"
+            >Lesson 6 — Error recovery: orElseSucceed, catchTag, retry</a
+          ></strong
+        >
+        <p class="small">
+          Recover from failures without <code>try/catch</code>:
+          <code>Effect.orElseSucceed</code> for fallback values,
+          <code>Effect.catchTag</code> for tagged error types,
+          <code>Effect.retry</code> for scheduled retries, and
+          <code>Effect.sandbox</code> to inspect failure causes as data.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0007-context-and-layer-dependency-injection.html"
+            >Lesson 7 — Context and Layer: dependency injection</a
+          ></strong
+        >
+        <p class="small">
+          Define services with <code>Context.Service</code>, consume them with
+          <code>Effect.service</code>, build layers with
+          <code>Layer.succeed</code>, compose them with
+          <code>Layer.merge</code>, and run effects with
+          <code>Effect.provide</code> — typed dependency injection without
+          manual argument threading.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0008-scoped-resources-acquireRelease-scope.html"
+            >Lesson 8 — Scoped resources: acquireRelease, Scope, scoped</a
+          ></strong
+        >
+        <p class="small">
+          Acquire resources with <code>Effect.acquireRelease</code> and
+          guarantee release on success, failure, or interruption. Run scoped
+          effects with <code>Effect.scoped</code>, which manages the
+          <code>Scope</code> lifetime and removes it from the effect's
+          <code>R</code> channel.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0009-concurrency-all-foreach-race.html"
+            >Lesson 9 — Concurrency: Effect.all, Effect.forEach, Effect.race, forkIn</a
+          ></strong
+        >
+        <p class="small">
+          Run multiple effects together. <code>Effect.all</code> and
+          <code>Effect.forEach</code> are sequential by default — pass
+          <code>concurrency</code> to parallelize. <code>Effect.race</code>
+          returns the first effect to complete, and
+          <code>Effect.forkIn</code> fires background jobs inside a
+          <code>Scope</code>.
+        </p>
+      </li>
     </ul>
 
     <h2>Reference</h2>
