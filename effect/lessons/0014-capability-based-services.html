@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 14 — Capability-based service design</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 14 — Services &amp; layers: design</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Capability-based service design</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0013-requirements-management.html"
+        >previous: requirements management</a
+      > ·
+      <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>One service, one capability</h2>
+    <p>
+      The most common service-design mistake is the <strong>monolithic service</strong>
+      — one `Context.Service` key whose interface bundles authentication, billing,
+      notifications, and reporting. It leaks unrelated requirements into every
+      consumer and makes the service hard to test, mock, and replace.
+    </p>
+    <p>
+      The fix is a <strong>capability-based service</strong>: each service owns
+      exactly one cohesive concern, and its interface exposes only what that
+      concern needs. Dependencies required to build it are captured at
+      construction time, never leaked into method signatures.
+    </p>
+
+    <div class="callout">
+      <strong>Rule of thumb:</strong> one capability per service. If a service
+      interface reads like a feature list (<code>processPayment</code>,
+      <code>validateWebhook</code>, <code>sendReceipt</code>, <code>generateReport</code>),
+      split it into <code>PaymentGateway</code>, <code>PaymentRefundGateway</code>,
+      <code>NotificationService</code>, and <code>ReportingService</code>.
+    </div>
+
+    <h2>The capability-based service module</h2>
+    <p>
+      A service module owns four roles:
+    </p>
+    <ul>
+      <li><strong>Interface</strong> — the TypeScript shape callers use.</li>
+      <li><strong>Service</strong> — the typed context key (the tag).</li>
+      <li><strong>layer</strong> — builds the service; exposes its true
+      dependency graph in its type.</li>
+      <li><strong>defaultLayer</strong> — <code>layer</code> with all its
+      dependencies wired in (only needed when <code>layer</code> has
+      unsatisfied requirements).</li>
+    </ul>
+
+    <p>
+      Runnable snippets use the <strong>function-form</strong> key
+      <code>Context.Service&lt;Shape&gt;("tag", { make })</code> so the code runs
+      under plain <code>node</code> (Node strips types). The class-form
+      <code>extends Context.Service&lt;Self, Shape&gt;()</code> is equivalent TS
+      but is not runnable under Node's type stripper, so it stays TS-only.
+    </p>
+
+    <h2>Example: Config + Database capabilities</h2>
+    <p>
+      <code>Config</code> has no dependencies. <code>Database</code> depends on
+      <code>Config</code> — that requirement is captured inside
+      <code>Layer.effect</code> and hidden from consumers by
+      <code>Layer.provide</code>.
+    </p>
+
+    <h2>3. No requirement leakage</h2>
+    <p>
+      Stable infrastructure dependencies (<code>Config</code>, connection pools,
+      HTTP clients) are captured in the <code>Layer.effect</code> closure at
+      construction time. Call-time concerns — transactions, request scope,
+      schema decoding — stay explicit in the method's return type. A captured
+      dependency does <em>not</em> appear in <code>R</code> for callers.
+    </p>
+
+    <h2>4. Optional capabilities with Effect.serviceOption</h2>
+    <p>
+      Not every capability is required. <code>Effect.serviceOption(key)</code>
+      returns <code>Option&lt;Service&gt;</code>, so a program can branch on
+      whether an optional service is present instead of failing when it is
+      missing.
+    </p>
+
+    <h2>5. Testing in isolation</h2>
+    <p>
+      Because each service is one capability, you can test it alone with a fake
+      layer:
+    </p>
+    <ul>
+      <li><code>Layer.succeed(Service, Service.of({...}))</code> — complete
+      fake, every method implemented at compile time.</li>
+      <li><code>Layer.mock(Service)({...})</code> — partial implementation;
+      unimplemented members defect at call time.</li>
+    </ul>
+
+    <div class="win">
+      <strong>Your win:</strong> build a stack of capability services where
+      <code>Database</code> depends on <code>Config</code>, wire them with
+      <code>defaultLayer</code>, run a program whose requirements are invisible
+      to callers, and toggle an optional <code>Cache</code> capability with
+      <code>serviceOption</code>.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save as
+      <code>service-design-demo.ts</code> and run
+      <code>node service-design-demo.ts</code> (Node strips types automatically).
+    </p>
+    <pre><code>import { Context, Effect, Layer, Option } from "effect"
+
+// --- Capability 1: Config — no dependencies, static value ---
+const Config = Context.Service&lt;{ readonly dbUrl: string }&gt;("Config", {
+  make: Effect.succeed({ dbUrl: "postgres://localhost:5432" })
+})
+
+const configLayer = Layer.succeed(Config, { dbUrl: "postgres://localhost:5432" })
+
+// --- Capability 2: Database — depends on Config ---
+const Database = Context.Service&lt;{
+  readonly query: (sql: string) => Effect.Effect&lt;string&gt;
+}&gt;("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Effect.service(Config)
+    return {
+      query: (sql: string) => Effect.succeed(`[${config.dbUrl}] ${sql}`)
+    }
+  })
+})
+
+// databaseLayer exposes its true dependency graph: Layer&lt;Database, never, Config&gt;
+const databaseLayer = Layer.effect(Database, Database.make)
+
+// defaultLayer satisfies Config, so consumers require nothing
+const defaultLayer = databaseLayer.pipe(Layer.provide(configLayer))
+
+// --- Program — consumes capabilities; requirements are invisible to callers ---
+const program = Effect.gen(function* () {
+  const database = yield* Effect.service(Database)
+  const result = yield* database.query("SELECT 1")
+  return result
+})
+
+console.log(
+  "program =&gt;",
+  Effect.runSync(Effect.provide(program, defaultLayer))
+)
+// =&gt; program =&gt; [postgres://localhost:5432] SELECT 1
+
+// --- Optional capability: Cache may or may not be present ---
+const Cache = Context.Service&lt;{
+  readonly get: (key: string) => Effect.Effect&lt;string | null&gt;
+}&gt;("Cache", {
+  make: Effect.succeed({ get: () => Effect.succeed&lt;string | null&gt;(null) })
+})
+
+const optionalProgram = Effect.gen(function* () {
+  const database = yield* Effect.service(Database)
+  const query = yield* database.query("SELECT 1")
+  const cache = yield* Effect.serviceOption(Cache)
+  if (Option.isSome(cache)) {
+    const hit = yield* cache.value.get("users")
+    return { query, cacheHit: hit != null }
+  }
+  return { query, cacheHit: false }
+})
+
+console.log(
+  "without cache =&gt;",
+  Effect.runSync(Effect.provide(optionalProgram, defaultLayer))
+)
+// =&gt; without cache =&gt; { query: "...", cacheHit: false }
+
+const cacheLayer = Layer.succeed(Cache, {
+  get: () => Effect.succeed&lt;string | null&gt;("cached")
+})
+console.log(
+  "with cache =&gt;",
+  Effect.runSync(
+    Effect.provide(optionalProgram, Layer.mergeAll(defaultLayer, cacheLayer))
+  )
+)
+// =&gt; with cache =&gt; { query: "...", cacheHit: true }</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz14">
+        <p>
+          <strong>1.</strong> What is a capability-based service?
+        </p>
+        <label><input type="radio" name="q1" value="a" /> One service does one thing </label>
+        <label><input type="radio" name="q1" value="b" /> One service handles all concerns </label>
+        <label><input type="radio" name="q1" value="c" /> One service hides every dependency </label>
+
+        <p>
+          <strong>2.</strong> Which constructor builds an effectful service with dependencies?
+        </p>
+        <label><input type="radio" name="q2" value="a" /> Layer.succeed wraps a finished value </label>
+        <label><input type="radio" name="q2" value="b" /> Layer.effect acquires a service effectfully </label>
+        <label><input type="radio" name="q2" value="c" /> Layer.sync builds a service lazily </label>
+
+        <p>
+          <strong>3.</strong> What does Layer.provide do to dependencies?
+        </p>
+        <label><input type="radio" name="q3" value="a" /> Layer.provide deletes every dependency service </label>
+        <label><input type="radio" name="q3" value="b" /> Layer.provide keeps all dependencies visible </label>
+        <label><input type="radio" name="q3" value="c" /> Layer.provide hides dependencies from view </label>
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback14" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      Lesson 15 turns to layer design: choosing constructors
+      (<code>succeed</code> / <code>sync</code> / <code>effect</code> /
+      <code>effectContext</code> / <code>effectDiscard</code> / <code>unwrap</code>),
+      resource management (<code>acquireRelease</code>, <code>forkScoped</code>),
+      and composing layers into a stack (infra → domain → app).
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Context.ts"
+        >Effect source — Context.ts</a
+      >
+      and
+      <a href="../../.repos/effect/packages/effect/src/Layer.ts"
+        >Effect source — Layer.ts</a
+      >
+      (local repo, Effect 4.2.1), plus the
+      <a href="https://effect.website/docs/v4/api/context"
+        >Effect v4 Context API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+
+    <script>
+      document.getElementById("quiz14").addEventListener("submit", (e) => {
+        e.preventDefault()
+        const answers = { q1: "a", q2: "b", q3: "c" }
+        const form = new FormData(e.target)
+        let correct = 0
+        const total = Object.keys(answers).length
+        for (const [name, expected] of Object.entries(answers)) {
+          if (form.get(name) === expected) correct++
+        }
+        const fb = document.getElementById("feedback14")
+        fb.style.display = "block"
+        fb.className = "feedback " + (correct === total ? "ok" : "bad")
+        fb.textContent =
+          correct === total
+            ? "All correct — one service does one thing; Layer.effect builds an effectful service with dependencies; Layer.provide hides dependencies from view."
+            : `You got ${correct} of ${total}. Re-read the \"One service, one capability\" and \"The capability-based service module\" sections, then try again.`
+      })
+    </script>
+  </main>
+</html>

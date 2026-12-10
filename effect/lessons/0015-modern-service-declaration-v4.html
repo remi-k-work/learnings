@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 15 — Modern Service Declaration (Effect v4)</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 15 — Services &amp; layers: modern v4 patterns</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Modern Service Declaration in Effect v4</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0014-capability-based-services.html"
+        >previous: capability-based services</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>From v3 options to v4 class syntax</h2>
+    <p>
+      Lessons 7–14 used the <strong>function-form</strong> <code>Context.Service</code> with
+      an options object (<code>make</code>, <code>fiberCached</code>, <code>defaultValue</code>).
+      Effect v4 introduces a <strong>class-style</strong> declaration that is now the recommended
+      pattern for new projects. This lesson bridges the two styles and introduces the modern
+      ES-module projection pattern.
+    </p>
+
+    <h2>1. The class-style declaration</h2>
+    <p>
+      The class form uses <code>Context.Service&lt;Self, Interface&gt;()</code> with the tag
+      as the argument. The class body stays <strong>empty</strong> — no <code>make</code>, no
+      static <code>layer</code>. Construction lives entirely in <code>Layer.effect</code>
+      at module scope.
+    </p>
+
+    <pre><code>// user-repo.ts
+import { Effect, Layer, Schema, Context } from "effect"
+
+class UserNotFound extends Schema.TaggedError&lt;UserNotFound&gt;()(
+  "UserNotFound",
+  { userId: Schema.String, message: Schema.String }
+) {}
+
+export interface Interface {
+  readonly findById: (id: string) => Effect.Effect&lt;User, UserNotFound&gt;
+  readonly create: (data: CreateUserData) => Effect.Effect&lt;User&gt;
+}
+
+// Class body is EMPTY — just a tag/identifier
+export class Service extends Context.Service&lt;Service, Interface&gt;()(
+  "@app/UserRepo"
+) {}</code></pre>
+
+    <p>
+      Compare with the v3 style from Lesson 10:
+    </p>
+
+    <pre><code>// v3 style (still works, but not recommended for new code)
+const UserRepo = Context.Service&lt;{
+  readonly findById: (id: string) => Effect.Effect&lt;User, UserNotFound&gt;
+  readonly create: (data: CreateUserData) => Effect.Effect&lt;User&gt;
+}&gt;("UserRepo", {
+  make: Effect.gen(function* () { /* ... */ }),
+  fiberCached: true
+})</code></pre>
+
+    <div class="callout">
+      <strong>Key differences:</strong>
+      <ul>
+        <li>Class body is <em>empty</em> — no <code>make:</code>, no <code>fiberCached:</code>, no <code>defaultValue:</code></li>
+        <li>Construction is a module-level <code>const layer = Layer.effect(Service, Effect.gen(...))</code></li>
+        <li>Return the implementation with <code>Service.of({ ... })</code>, not a plain object</li>
+        <li>Type parameter order: <code>Context.Service&lt;Self, Interface&gt;()</code></li>
+      </ul>
+    </div>
+
+    <h2>2. Building the layer with <code>Layer.effect</code></h2>
+    <p>
+      <code>Layer.effect</code> takes the service <strong>class</strong> (not an instance) and
+      an effect that builds the implementation. Inside the effect, you <code>yield*</code>
+      dependencies, then return <code>Service.of({ ... })</code>.
+    </p>
+
+    <pre><code>export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const db = yield* DatabaseClient.Service // capture dependency
+
+    const findById = Effect.fn("UserRepo.findById")(function* (id: string) {
+      const row = yield* db.query&lt;User | undefined&gt;(
+        "SELECT * FROM users WHERE id = ?",
+        id
+      )
+      if (!row)
+        return yield* new UserNotFound({
+          userId: id,
+          message: `User ${id} not found`
+        })
+      return row
+    })
+
+    const create = Effect.fn("UserRepo.create")(function* (data: CreateUserData) {
+      return yield* db.insert("users", data)
+    })
+
+    return Service.of({ findById, create }) // ← Service.of, not plain object
+  })
+)</code></pre>
+
+    <div class="callout">
+      <strong>Why <code>Service.of()</code>?</strong> It ensures the returned object
+      matches the <code>Interface</code> exactly and enables proper type inference
+      for the service's shape. A plain object literal would lose the branded type.
+    </div>
+
+    <h2>3. <code>Effect.fn</code> for traced operations</h2>
+    <p>
+      <code>Effect.fn("Domain.methodName")</code> wraps a generator function to create
+      a traced operation. The span name uses the <strong>projected domain name</strong>
+      (<code>UserRepo.findById</code>), not the file-local <code>Service</code> name.
+    </p>
+
+    <pre><code>// In the same module, the projected name is "UserRepo"
+const findById = Effect.fn("UserRepo.findById")(function* (id: string) {
+  // ...
+})</code></pre>
+
+    <p>
+      <code>Effect.fnUntraced</code> and <code>Effect.fnUntracedEager</code> exist for
+      performance-critical paths where you don't want span overhead. They accept an
+      optional <code>{ self }</code> argument to bind <code>this</code>.
+    </p>
+
+    <h2>4. The ES-module projection pattern</h2>
+    <p>
+      The owning leaf module self-exports its canonical identity using a namespace export:
+    </p>
+
+    <pre><code>// user-repo.ts (owning leaf)
+export * as UserRepo from "./user-repo.js"
+
+// services.ts (folder barrel — only relays)
+export { UserRepo } from "./user-repo.js"
+
+// Consumer imports the canonical identity
+import { UserRepo } from "../services/user-repo"
+// or from barrel: import { UserRepo } from "../services"</code></pre>
+
+    <p>
+      This gives callers a domain-specific namespace without TypeScript <code>namespace</code>
+      declarations. Consumers use <code>UserRepo.Service</code> and <code>UserRepo.defaultLayer</code>.
+    </p>
+
+    <h2>5. <code>layer</code> vs <code>defaultLayer</code></h2>
+    <p>
+      The raw <code>layer</code> exposes the service's <strong>true dependency graph</strong>
+      in its type signature. Tests compose against <code>layer</code> directly, providing
+      mock layers.
+    </p>
+
+    <pre><code>// layer: Layer&lt;UserRepo.Service, never, DatabaseClient.Service&gt;
+//         ▲                        ▲                   ▲
+//         │                        │                   └─ Requires DatabaseClient
+//         │                        └─ Cannot fail during construction
+//         └─ Produces UserRepo.Service
+
+export const layer = Layer.effect(Service, Effect.gen(function* () {
+  const db = yield* DatabaseClient.Service
+  // ...
+  return Service.of({ findById, create })
+}))
+
+// defaultLayer: fully-wired production composition
+// Only needed when layer has unsatisfied requirements
+export const defaultLayer = layer.pipe(
+  Layer.provide(DatabaseClient.defaultLayer)
+)</code></pre>
+
+    <div class="callout">
+      <strong>Rule of thumb:</strong>
+      <ul>
+        <li><code>layer</code> — always export; exposes true dependencies for testing</li>
+        <li><code>defaultLayer</code> — only when <code>layer</code> has unsatisfied requirements</li>
+        <li>Self-contained services (no external deps) export only <code>layer</code></li>
+      </ul>
+    </div>
+
+    <h2>6. Default layer composition</h2>
+    <p>
+      Compose <code>defaultLayer</code> directly in the normal case:
+    </p>
+
+    <pre><code>export const defaultLayer = layer.pipe(
+  Layer.provide(DepA.defaultLayer),
+  Layer.provide(DepB.defaultLayer)
+)</code></pre>
+
+    <p>
+      Use <code>Layer.suspend(() => ...)</code> <strong>only</strong> when module evaluation
+      order or a real import cycle requires deferral:
+    </p>
+
+    <pre><code>export const defaultLayer = Layer.suspend(() =>
+  layer.pipe(Layer.provide(Dep.defaultLayer))
+)</code></pre>
+
+    <p>
+      <strong>Do not</strong> wrap every <code>defaultLayer</code> in
+      <code>Layer.unwrap(Effect.sync(...))</code> by default.
+    </p>
+
+    <h2>7. What does NOT exist in v4 (removed from v3)</h2>
+    <table style="width:100%;border-collapse:collapse;font-size:14px;margin-top:8px;">
+      <thead>
+        <tr style="text-align:left;border-bottom:2px solid var(--border);">
+          <th style="padding:8px;width:30%;">Removed v3 option</th>
+          <th style="padding:8px;">Replacement</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>accessors: true</code></td><td>Use <code>yield*</code> or <code>.use()</code> / <code>.useSync()</code></td></tr>
+        <tr><td><code>effect:</code> option</td><td>Use <code>Layer.effect</code> externally</td></tr>
+        <tr><td><code>succeed:</code> option</td><td>Use <code>Layer.succeed</code> externally</td></tr>
+        <tr><td><code>dependencies: [...]</code></td><td>Use <code>Layer.provide</code> on the layer</td></tr>
+      </tbody>
+    </table>
+
+    <h2>8. Accessing the service</h2>
+    <pre><code>// In generators (preferred)
+const program = Effect.gen(function* () {
+  const repo = yield* UserRepo.Service
+  const user = yield* repo.findById("123")
+  return user
+})
+
+// One-liners
+const oneQuery = UserRepo.Service.use((repo) => repo.findById("123"))
+const syncAccess = UserRepo.Service.useSync((repo) => repo.findById("123"))</code></pre>
+
+    <h2>Complete example: UserRepo with all pieces</h2>
+    <pre><code>// user-repo.ts
+import { Effect, Layer, Schema, Context } from "effect"
+
+class UserNotFound extends Schema.TaggedError&lt;UserNotFound&gt;()(
+  "UserNotFound",
+  { userId: Schema.String, message: Schema.String }
+) {}
+
+interface User {
+  readonly id: string
+  readonly name: string
+  readonly email: string
+}
+
+interface CreateUserData {
+  readonly name: string
+  readonly email: string
+}
+
+export interface Interface {
+  readonly findById: (id: string) => Effect.Effect&lt;User, UserNotFound&gt;
+  readonly create: (data: CreateUserData) => Effect.Effect&lt;User&gt;
+}
+
+export class Service extends Context.Service&lt;Service, Interface&gt;()(
+  "@app/UserRepo"
+) {}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const db = yield* DatabaseClient.Service
+
+    const findById = Effect.fn("UserRepo.findById")(function* (id: string) {
+      const row = yield* db.query&lt;User | undefined&gt;(
+        "SELECT * FROM users WHERE id = ?",
+        id
+      )
+      if (!row)
+        return yield* new UserNotFound({
+          userId: id,
+          message: `User ${id} not found`
+        })
+      return row
+    })
+
+    const create = Effect.fn("UserRepo.create")(function* (data: CreateUserData) {
+      return yield* db.insert("users", data)
+    })
+
+    return Service.of({ findById, create })
+  })
+)
+
+export const defaultLayer = layer.pipe(
+  Layer.provide(DatabaseClient.defaultLayer)
+)
+
+export * as UserRepo from "./user-repo.js"</code></pre>
+
+    <div class="win">
+      <strong>Your win:</strong> you can now declare services using the modern v4 class syntax,
+      build them with <code>Layer.effect</code> external to the class, return implementations
+      with <code>Service.of()</code>, trace operations with <code>Effect.fn</code> using the
+      projected domain name, and expose both <code>layer</code> (for testing) and
+      <code>defaultLayer</code> (for production) with the ES-module projection pattern.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's <code>node_modules</code>. Save as
+      <code>modern-service-demo.ts</code> and run <code>node modern-service-demo.ts</code>
+      (Node 22.6+ strips TypeScript types automatically).
+    </p>
+
+    <pre><code>import { Context, Effect, Layer } from "effect"
+
+// 1. Config — no dependencies
+const Config = Context.Service&lt;{ readonly apiUrl: string }&gt;()("@app/Config", {})
+
+const configLayer = Layer.succeed(Config, { apiUrl: "https://api.example.com" })
+
+// 2. Database — depends on Config
+class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) => Effect.Effect&lt;string&gt;
+}&gt;()("@app/Database", {}) {}
+
+const databaseLayer = Layer.effect(
+  Database,
+  Effect.gen(function* () {
+    const config = yield* Config
+    return Database.of({
+      query: (sql) => Effect.succeed(`[${config.apiUrl}] ${sql}`)
+    })
+  })
+)
+
+const databaseDefaultLayer = databaseLayer.pipe(Layer.provide(configLayer))
+
+// 3. UserRepo — depends on Database
+interface User {
+  readonly id: string
+  readonly name: string
+}
+
+class UserRepo extends Context.Service&lt;UserRepo, {
+  readonly findById: (id: string) => Effect.Effect&lt;User&gt;
+}&gt;()("@app/UserRepo", {}) {}
+
+const userRepoLayer = Layer.effect(
+  UserRepo,
+  Effect.gen(function* () {
+    const db = yield* Database
+    const findById = Effect.fn("UserRepo.findById")(function* (id: string) {
+      return yield* db.query(`SELECT * FROM users WHERE id = ${id}`)
+        .pipe(Effect.map((row) => ({ id, name: row })))
+    })
+    return UserRepo.of({ findById })
+  })
+)
+
+const userRepoDefaultLayer = userRepoLayer.pipe(Layer.provide(databaseDefaultLayer))
+
+// 4. Run it
+const program = Effect.gen(function* () {
+  const repo = yield* UserRepo
+  return yield* repo.findById("42")
+})
+
+console.log(Effect.runSync(Effect.provide(program, userRepoDefaultLayer)))
+// => { id: "42", name: "[https://api.example.com] SELECT * FROM users WHERE id = 42" }</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz15">
+        <p>
+          <strong>1.</strong> In v4 class-style <code>Context.Service</code>, where does the
+          construction logic live?
+        </p>
+        <label><input type="radio" name="q1" value="a" /> Inside the class body as a static <code>make</code> </label>
+        <label><input type="radio" name="q1" value="b" /> In a module-level <code>Layer.effect</code> </label>
+        <label><input type="radio" name="q1" value="c" /> In the class constructor </label>
+
+        <p>
+          <strong>2.</strong> What does <code>Service.of({ ... })</code> do?
+        </p>
+        <label><input type="radio" name="q2" value="a" /> Creates a new service class </label>
+        <label><input type="radio" name="q2" value="b" /> Validates and returns the implementation matching the Interface </label>
+        <label><input type="radio" name="q2" value="c" /> Registers the service globally </label>
+
+        <p>
+          <strong>3.</strong> What span name should <code>Effect.fn</code> use?
+        </p>
+        <label><input type="radio" name="q3" value="a" /> The file-local role name <code>Service.method</code> </label>
+        <label><input type="radio" name="q3" value="b" /> The projected domain name <code>Domain.method</code> </label>
+        <label><input type="radio" name="q3" value="c" /> The class name </label>
+
+        <p>
+          <strong>4.</strong> When do you need a <code>defaultLayer</code>?
+        </p>
+        <label><input type="radio" name="q4" value="a" /> Always — every service needs one </label>
+        <label><input type="radio" name="q4" value="b" /> Only when <code>layer</code> has unsatisfied requirements </label>
+        <label><input type="radio" name="q4" value="c" /> Never — use <code>layer</code> directly </label>
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback15" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      Lesson 16 covers <strong>capability-based service design</strong> — splitting
+      monolithic services into focused capabilities, preventing requirement leakage,
+      and composing capabilities with <code>Layer.mergeAll</code>.
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Context.ts"
+        >Effect source — Context.ts</a
+      >,
+      <a href="../../.repos/effect/packages/effect/src/Layer.ts"
+        >Layer.ts</a
+      >
+      (local repo, Effect 4.2.1), and the
+      <a href="https://effect.website/docs/v4/api/context"
+        >Effect v4 Context API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+  </main>
+
+  <script>
+    document.getElementById("quiz15").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const answers = { q1: "b", q2: "b", q3: "b", q4: "b" };
+      const form = new FormData(e.target);
+      let correct = 0;
+      const total = Object.keys(answers).length;
+      for (const [name, expected] of Object.entries(answers)) {
+        if (form.get(name) === expected) correct++;
+      }
+      const fb = document.getElementById("feedback15");
+      fb.style.display = "block";
+      fb.className = "feedback " + (correct === total ? "ok" : "bad");
+      fb.textContent =
+        correct === total
+          ? "All correct — construction in Layer.effect, Service.of validates, Effect.fn uses domain name, defaultLayer only when layer has requirements."
+          : `You got ${correct} of ${total}. Re-read the relevant sections, then try again.`;
+    });
+  </script>
+</html>

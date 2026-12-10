@@ -150,6 +150,154 @@
           <code>Scope</code>.
         </p>
       </li>
+      <li>
+        <strong
+          ><a href="0010-services-in-depth.html"
+            >Lesson 10 — Services in depth: effectful construction, fiber caching, defaults</a
+          ></strong
+        >
+        <p class="small">
+          Services with <code>make</code> for effectful construction,
+          <code>Layer.effect</code> and <code>Layer.provide</code> for wiring,
+          <code>fiberCached: true</code> for per-fiber sharing,
+          <code>defaultValue</code> for fallbacks, <code>.use()</code>/
+          <code>.useSync()</code> for one-liners, class form syntax.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0011-layer-composition.html"
+            >Lesson 11 — Layer composition: provide vs provideMerge vs flatMap</a
+          ></strong
+        >
+        <p class="small">
+          <code>Layer&lt;ROut, E, RIn&gt;</code> type, <code>Layer.provide</code>
+          hides dependencies, <code>Layer.provideMerge</code> retains them,
+          <code>Layer.flatMap</code> builds layers dynamically from produced
+          values, type differences table.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0012-layer-memoization.html"
+            >Lesson 12 — Layer memoization: MemoMap, buildWithMemoMap, forkMemoMap</a
+          ></strong
+        >
+        <p class="small">
+          <code>Layer.makeMemoMap</code>, <code>buildWithMemoMap</code>,
+          <code>forkMemoMap</code>, <code>Layer.build</code>, instance-identity
+          keying, same vs separate memo maps, fork inheritance, one-shot API.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0013-requirements-management.html"
+            >Lesson 13 — Requirements management: context, contextWith, inspecting R</a
+          ></strong
+        >
+        <p class="small">
+          <code>Effect.context()</code>, <code>Effect.contextWith()</code>,
+          <code>Effect.service()</code>, <code>Context.get</code>,
+          <code>Context.getOption</code>, partial provision leaves remaining R,
+          branching on optional services.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0014-capability-based-services.html"
+            >Lesson 14 — Capability-based service design</a
+          ></strong
+        >
+        <p class="small">
+          One service, one capability. Split monolithic services, optional
+          capabilities with <code>serviceOption</code>, interface-only contracts
+          for platform adapters, promoting helpers to services, and coordinator
+          services for lifecycle state.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0015-modern-service-declaration-v4.html"
+            >Lesson 15 — Modern Service Declaration (Effect v4)</a
+          ></strong
+        >
+        <p class="small">
+          Class-style <code>Context.Service</code>, empty class body,
+          <code>Layer.effect</code> external to class, <code>Service.of()</code>,
+          <code>Effect.fn</code> with domain span names, ES-module projection
+          pattern, <code>layer</code> vs <code>defaultLayer</code>, direct
+          composition vs <code>Layer.suspend</code>.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0016-capability-based-services-deep.html"
+            >Lesson 16 — Capability-Based Service Design (Deep Dive)</a
+          ></strong
+        >
+        <p class="small">
+          Monolithic service anti-pattern, splitting into focused capabilities
+          (<code>PaymentGateway</code>, <code>PaymentRefundGateway</code>),
+          composing per implementation with <code>Layer.mergeAll</code>,
+          optional capabilities with <code>serviceOption</code>, interface-only
+          contracts for platform adapters, promoting helpers, coordinator
+          services, naming conventions.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0017-requirements-management-no-leakage.html"
+            >Lesson 17 — Requirements Management: No Leakage</a
+          ></strong
+        >
+        <p class="small">
+          Capture stable deps in <code>Layer.effect</code> closure vs explicit
+          call-time requirements in method <code>R</code>, prevent requirement
+          leakage, whole-function transforms with <code>Effect.fn</code> for
+          logging/error mapping, testing with captured dependencies.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0018-layer-design-deep.html"
+            >Lesson 18 — Layer Design Deep Dive</a
+          ></strong
+        >
+        <p class="small">
+          Choosing constructors (<code>succeed</code>/<code>sync</code>/<code>effect</code>/<code>effectContext</code>/<code>effectDiscard</code>/<code>unwrap</code>),
+          resource management with <code>acquireRelease</code>, background work
+          with <code>forkScoped</code>, merge vs provide vs provideMerge,
+          layered architecture (infra → domain → app), multiple implementations,
+          error handling, <code>provideMerge</code> for deliberate exposure,
+          caching with <code>Effect.cached</code>.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0019-layer-memoization-deep.html"
+            >Lesson 19 — Layer Memoization and Sharing Deep Dive</a
+          ></strong
+        >
+        <p class="small">
+          <code>MemoMap</code>, <code>buildWithMemoMap</code>, <code>forkMemoMap</code>,
+          <code>Layer.build</code>, instance-identity keying, parent/child fork
+          semantics, <code>Layer.fresh</code> for isolation, composition memoization,
+          how <code>Effect.provide</code> uses memo maps internally.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="0020-advanced-testing-patterns.html"
+            >Lesson 20 — Advanced Testing Patterns</a
+          ></strong
+        >
+        <p class="small">
+          <code>Layer.succeed</code> vs <code>Layer.mock</code>, stateful test
+          fakes with <code>Layer.effectContext</code> and test-control services,
+          testing capability services in isolation, composing test layer stacks,
+          property-based testing with layers, scoped resource lifecycle tests.
+        </p>
+      </li>
     </ul>
 
     <p class="small">

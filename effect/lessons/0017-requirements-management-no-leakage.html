@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-width=1" />
+  <title>Lesson 17 — Requirements Management: No Leakage</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 17 — Services &amp; layers: requirements</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Requirements Management — No Leakage</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0016-capability-based-services-deep.html"
+        >previous: capability-based services (deep)</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>The core principle</h2>
+    <p>
+      <strong>Capture stable implementation dependencies at construction time.</strong> Preserve
+      intentional call-time requirements (transactions, request context, schema decoding) in
+      method return types. Capturing those in an application-lifetime layer would give them
+      the wrong lifetime or authority.
+    </p>
+
+    <h2>What gets captured vs. what stays explicit</h2>
+
+    <table style="width:100%;border-collapse:collapse;font-size:14px;margin-top:8px;">
+      <thead>
+        <tr style="text-align:left;border-bottom:2px solid var(--border);">
+          <th style="padding:8px;width:40%;">Captured in <code>Layer.effect</code> closure (hidden from callers)</th>
+          <th style="padding:8px;">Explicit in method return type <code>R</code> (caller-supplied)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Connection pools, HTTP clients</td><td>Database transactions</td></tr>
+        <tr><td>Configuration, API keys</td><td>Request-scoped context (tenant, user)</td></tr>
+        <tr><td>Cryptographic primitives (SecureRandom)</td><td>Schema encoding/decoding services</td></tr>
+        <tr><td>File system, process spawner</td><td>Tracing/observability context</td></tr>
+        <tr><td>Long-lived caches, registries</td><td>Authorization/permission checks</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <strong>Rule:</strong> <code>R = never</code> is appropriate only when the operation has
+      no intentional caller-supplied context. If a method needs a transaction, its return
+      type should be <code>Effect.Effect&lt;Result, Error, Transaction&gt;</code> — not
+      <code>Effect.Effect&lt;Result, Error, never&gt;</code> with the transaction captured
+      at service construction.
+    </div>
+
+    <h2>Pattern: Database with captured pool</h2>
+    <p>
+      The <code>ConnectionPool</code> is a stable infrastructure dependency. It's captured
+      in the <code>Layer.effect</code> closure. The <code>query</code> method has
+      <code>R = never</code> because it acquires/releases connections internally.
+    </p>
+
+    <pre><code>// database.ts
+import { Effect, Layer, Schema, Context } from "effect"
+
+class QueryError extends Schema.TaggedError&lt;QueryError&gt;()("QueryError", {
+  message: Schema.String
+}) {}
+
+export interface Interface {
+  readonly query: (sql: string) => Effect.Effect&lt;QueryResult, QueryError&gt;
+  //                    ▲                    ▲
+  //                    │                    └─ R = never (no caller-supplied context)
+  //                    └─ Error channel is explicit
+}
+
+export class Service extends Context.Service&lt;Service, Interface&gt;()(
+  "@services/Database"
+) {}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const pool = yield* ConnectionPool.Service // ← Captured in closure
+
+    const query = Effect.fn("Database.query")(function* (sql: string) {
+      // Requirements = never; dependencies are in the closure
+      const conn = yield* pool.acquire()
+      try {
+        return yield* conn.execute(sql)
+      } finally {
+        yield* pool.release(conn)
+      }
+    })
+
+    return Service.of({ query })
+  })
+)
+
+export const defaultLayer = layer.pipe(
+  Layer.provide(ConnectionPool.defaultLayer)
+)
+
+export * as Database from "./database.js"</code></pre>
+
+    <p>
+      Dependencies are handled by:
+    </p>
+    <ol>
+      <li><strong><code>Layer.effect</code> closure</strong> — services captured at construction time via <code>yield*</code></li>
+      <li><strong><code>Layer.provide</code></strong> — wires dependency layers into <code>defaultLayer</code></li>
+    </ol>
+
+    <p>
+      Both remove stable infrastructure dependencies from method signatures.
+    </p>
+
+    <h2>Pattern: Transaction as explicit requirement</h2>
+    <p>
+      A transaction is <strong>not</strong> stable infrastructure — it's scoped to a business
+      operation. It must stay explicit in the method's <code>R</code>:
+    </p>
+
+    <pre><code>// transactional-repo.ts
+import { Effect, Context } from "effect"
+import { Database } from "./database.js"
+import { Transaction } from "./transaction.js"
+
+export interface Interface {
+  readonly transfer: (
+    from: AccountId,
+    to: AccountId,
+    amount: Cents
+  ) => Effect.Effect&lt;void, TransferError, Transaction&gt;
+  //                                                          ▲
+  //                                                          └─ Caller MUST provide Transaction
+}
+
+export class Service extends Context.Service&lt;Service, Interface&gt;()(
+  "@app/TransferRepo"
+) {}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const db = yield* Database.Service // Captured stable dependency
+
+    const transfer = Effect.fn("TransferRepo.transfer")(
+      function* (from: AccountId, to: AccountId, amount: Cents) {
+        // Transaction is NOT captured — it's in R, provided by caller
+        const tx = yield* Transaction.current
+        yield* db.query(`UPDATE accounts SET balance = balance - ${amount} WHERE id = '${from}'`)
+        yield* db.query(`UPDATE accounts SET balance = balance + ${amount} WHERE id = '${to}'`)
+      }
+    )
+
+    return Service.of({ transfer })
+  })
+)
+
+// No defaultLayer — layer has no unsatisfied requirements
+// (Database is provided by defaultLayer composition at app level)
+
+export * as TransferRepo from "./transfer-repo.js"</code></pre>
+
+    <p>
+      The caller provides the transaction:
+    </p>
+
+    <pre><code>const program = Effect.gen(function* () {
+  yield* Transaction.run(() => Effect.gen(function* () {
+    const repo = yield* TransferRepo.Service
+    yield* repo.transfer("acc-1", "acc-2", 1000)
+  }))
+})</code></pre>
+
+    <h2>Whole-function transforms with <code>Effect.fn</code></h2>
+    <p>
+      Additional arguments after an <code>Effect.fn</code> body transform the <strong>whole
+      function call</strong>. Each transform receives the previous effect followed by the
+      original arguments. Use this for concise boundary policy:
+    </p>
+
+    <pre><code>const get = Effect.fn("UserRepo.get")(
+  function* (id: UserId) {
+    return yield* database.getUser(id)
+  },
+  // Transform 1: annotate logs with the userId
+  (effect, id) =>
+    effect.pipe(
+      Effect.annotateLogs({ userId: id })
+    ),
+  // Transform 2: map errors to domain vocabulary
+  (effect, id) =>
+    effect.pipe(
+      Effect.mapError((cause) => new PersistenceError({ cause, userId: id }))
+    )
+)</code></pre>
+
+    <p>
+      <strong>Transform signature:</strong> <code>(effect, ...originalArgs) => Effect</code>
+    </p>
+
+    <div class="callout">
+      <strong>Prefer one or two readable transforms</strong> over a long wrapper pipeline.
+      These transforms apply to <strong>every execution</strong> of the returned function.
+      Keep branch-local handling (retries, fallbacks) in the generator body.
+    </div>
+
+    <h2>Complete example: UserRepo with transforms</h2>
+
+    <pre><code>// user-repo.ts
+import { Effect, Layer, Schema, Context } from "effect"
+import { Database } from "./database.js"
+
+class UserNotFound extends Schema.TaggedError&lt;UserNotFound&gt;()(
+  "UserNotFound",
+  { userId: Schema.String, message: Schema.String }
+) {}
+
+class PersistenceError extends Schema.TaggedError&lt;PersistenceError&gt;()(
+  "PersistenceError",
+  { cause: Schema.Unknown, userId: Schema.String }
+) {}
+
+interface User {
+  readonly id: string
+  readonly name: string
+  readonly email: string
+}
+
+export interface Interface {
+  readonly findById: (id: string) => Effect.Effect&lt;User, UserNotFound | PersistenceError&gt;
+  readonly create: (data: CreateUserData) => Effect.Effect&lt;User, PersistenceError&gt;
+}
+
+export class Service extends Context.Service&lt;Service, Interface&gt;()(
+  "@app/UserRepo"
+) {}
+
+export const layer = Layer.effect(
+  Service,
+  Effect.gen(function* () {
+    const db = yield* Database.Service
+
+    const findById = Effect.fn("UserRepo.findById")(
+      function* (id: string) {
+        const row = yield* db.query&lt;User | undefined&gt;(
+          "SELECT * FROM users WHERE id = ?",
+          id
+        )
+        if (!row)
+          return yield* new UserNotFound({ userId: id, message: `User ${id} not found` })
+        return row
+      },
+      // Transform: annotate all logs with userId
+      (effect, id) =>
+        effect.pipe(Effect.annotateLogs({ userId: id })),
+      // Transform: map low-level errors to domain error
+      (effect, id) =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            new PersistenceError({ cause, userId: id })
+          )
+        )
+    )
+
+    const create = Effect.fn("UserRepo.create")(
+      function* (data: CreateUserData) {
+        return yield* db.insert("users", data)
+      },
+      // Single transform for create
+      (effect, data) =>
+        effect.pipe(
+          Effect.annotateLogs({ email: data.email }),
+          Effect.mapError((cause) =>
+            new PersistenceError({ cause, userId: data.email })
+          )
+        )
+    )
+
+    return Service.of({ findById, create })
+  })
+)
+
+export const defaultLayer = layer.pipe(
+  Layer.provide(Database.defaultLayer)
+)
+
+export * as UserRepo from "./user-repo.js"</code></pre>
+
+    <h2>Testing: isolating the service</h2>
+    <p>
+      Because stable dependencies are captured and explicit requirements are in <code>R</code>,
+      testing is straightforward:
+    </p>
+
+    <pre><code>import { Effect, Layer } from "effect"
+import { UserRepo } from "./user-repo.js"
+import { Database } from "./database.js"
+
+// Fake Database for testing
+const TestDatabase = Layer.succeed(Database.Service, Database.Service.of({
+  query: (sql) =>
+    Effect.succeed(sql.includes("WHERE id = '42'")
+      ? { id: "42", name: "Test User", email: "test@example.com" }
+      : undefined),
+  insert: (table, data) => Effect.succeed({ ...data, id: "new-id" })
+}))
+
+// Test UserRepo in isolation
+const testProgram = Effect.gen(function* () {
+  const repo = yield* UserRepo.Service
+  const user = yield* repo.findById("42")
+  return user
+})
+
+const result = Effect.runSync(
+  Effect.provide(testProgram, UserRepo.layer.pipe(Layer.provide(TestDatabase)))
+)
+// { id: "42", name: "Test User", email: "test@example.com" }</code></pre>
+
+    <p>
+      Or use <code>Layer.mock</code> for partial implementations:
+    </p>
+
+    <pre><code>const TestDatabase = Layer.mock(Database.Service)({
+  query: (sql) => Effect.succeed(/* ... */),
+  // insert will defect if called — good for ensuring it's not used
+})</code></pre>
+
+    <div class="win">
+      <strong>Your win:</strong> you can now distinguish between stable infrastructure
+      (captured in <code>Layer.effect</code> closure) and call-time context (explicit in
+      method <code>R</code>), prevent requirement leakage, apply whole-function transforms
+      with <code>Effect.fn</code> for logging/error mapping, and test services in isolation
+      by providing fake dependencies at the layer level.
+    </div>
+
+    <h2>Try it locally</h2>
+    <pre><code>import { Context, Effect, Layer, Schema } from "effect"
+
+// Stable dependency: Config (captured)
+const Config = Context.Service&lt;{ readonly dbUrl: string }&gt;()("@app/Config", {})
+
+const ConfigLive = Layer.succeed(Config, { dbUrl: "postgres://localhost:5432" })
+
+// Stable dependency: Database (captures Config)
+class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) => Effect.Effect&lt;string&gt;
+}&gt;()("@app/Database", {}) {}
+
+const DatabaseLive = Layer.effect(
+  Database,
+  Effect.gen(function* () {
+    const config = yield* Config
+    return Database.of({
+      query: (sql) => Effect.succeed(`[${config.dbUrl}] ${sql}`)
+    })
+  })
+).pipe(Layer.provide(ConfigLive))
+
+// Service with explicit Transaction requirement
+class Transaction extends Context.Service&lt;Transaction, {
+  readonly current: Effect.Effect&lt;{ commit: () => Effect.Effect&lt;void&gt; }&gt;
+}&gt;()("@app/Transaction", {}) {}
+
+const TransactionLive = Layer.succeed(Transaction, {
+  current: Effect.succeed({
+    commit: () => Effect.succeed(undefined)
+  })
+})
+
+// TransferRepo — captures Database, requires Transaction explicitly
+class TransferRepo extends Context.Service&lt;TransferRepo, {
+  readonly transfer: (from: string, to: string, amount: number) =>
+    Effect.Effect&lt;void, Error, Transaction&gt;
+}&gt;()("@app/TransferRepo", {}) {}
+
+const TransferRepoLive = Layer.effect(
+  TransferRepo,
+  Effect.gen(function* () {
+    const db = yield* Database // Captured
+    return TransferRepo.of({
+      transfer: Effect.fn("TransferRepo.transfer")(
+        function* (from: string, to: string, amount: number) {
+          const tx = yield* Transaction.current
+          yield* db.query(`UPDATE accounts SET balance = balance - ${amount} WHERE id = '${from}'`)
+          yield* db.query(`UPDATE accounts SET balance = balance + ${amount} WHERE id = '${to}'`)
+          return yield* tx.commit()
+        }
+      )
+    })
+  })
+)
+
+// Run it
+const program = Effect.gen(function* () {
+  const repo = yield* TransferRepo.Service
+  yield* Transaction.run(() => repo.transfer("acc-1", "acc-2", 100))
+})
+
+const runnable = Effect.provide(
+  program,
+  Layer.mergeAll(TransferRepoLive, TransactionLive)
+)
+
+console.log(Effect.runSync(runnable))
+// => undefined (but you'd see the DB queries in a real implementation)</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz17">
+        <p>
+          <strong>1.</strong> Where should a connection pool be captured?
+        </p>
+        <label><input type="radio" name="q1" value="a" /> In the method's return type R </label>
+        <label><input type="radio" name="q1" value="b" /> In the Layer.effect closure at construction time </label>
+        <label><input type="radio" name="q1" value="c" /> As a global variable </label>
+
+        <p>
+          <strong>2.</strong> Where should a database transaction appear?
+        </p>
+        <label><input type="radio" name="q2" value="a" /> Captured in Layer.effect </label>
+        <label><input type="radio" name="q2" value="b" /> In the method's return type R </label>
+        <label><input type="radio" name="q2" value="c" /> As a defaultValue on the service </label>
+
+        <p>
+          <strong>3.</strong> What does an Effect.fn transform receive?
+        </p>
+        <label><input type="radio" name="q3" value="a" /> Only the effect </label>
+        <label><input type="radio" name="q3" value="b" /> The effect followed by the original arguments </label>
+        <label><input type="radio" name="q3" value="c" /> The service instance </label>
+
+        <p>
+          <strong>4.</strong> When is R = never appropriate for a service method?
+        </p>
+        <label><input type="radio" name="q4" value="a" /> Always — keeps types simple </label>
+        <label><input type="radio" name="q4" value="b" /> Only when the operation has no intentional caller-supplied context </label>
+        <label><input type="radio" name="q4" value="c" /> Never — every method needs some context </label>
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback17" class="feedback"></div>
+    </div>
+
+    <h2>Next</h2>
+    <p>
+      Lesson 18 covers <strong>layer design deep dive</strong> — choosing constructors
+      (<code>succeed</code>/<code>sync</code>/<code>effect</code>/<code>effectContext</code>/<code>effectDiscard</code>/<code>unwrap</code>),
+      resource management with <code>acquireRelease</code> and <code>forkScoped</code>,
+      and composing layers into an application stack (infra → domain → app).
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Layer.ts"
+        >Effect source — Layer.ts</a
+      >,
+      <a href="../../.repos/effect/packages/effect/src/Context.ts"
+        >Effect source — Context.ts</a
+      >
+      (local repo, Effect 4.2.1).
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+  </main>
+
+  <script>
+    document.getElementById("quiz17").addEventListener("submit", (e) => {
+      e.preventDefault()
+      const answers = { q1: "b", q2: "b", q3: "b", q4: "b" }
+      const form = new FormData(e.target)
+      let correct = 0
+      const total = Object.keys(answers).length
+      for (const [name, expected] of Object.entries(answers)) {
+        if (form.get(name) === expected) correct++
+      }
+      const fb = document.getElementById("feedback17")
+      fb.style.display = "block"
+      fb.className = "feedback " + (correct === total ? "ok" : "bad")
+      fb.textContent =
+        correct === total
+          ? "All correct — pools captured in Layer.effect, transactions in method R, transforms receive (effect, ...args), R=never only when no caller context needed."
+          : `You got ${correct} of ${total}. Re-read the relevant sections, then try again.`
+    })
+  </script>
+</html>

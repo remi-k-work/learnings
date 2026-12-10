@@ -108,3 +108,32 @@ The student understands layer memoization: build once, share via MemoMap, contro
 ### New floor for future teaching
 
 The student completes the Effect DI block: services, layer composition (`provide`/`provideMerge`/`flatMap`), layer memoization (`MemoMap`/`buildWithMemoMap`/`forkMemoMap`/`build`), and requirements management (`context`/`contextWith`/inspecting `R`). This finishes Lessons 10–13 of the services-and-layers sequence.
+
+---
+
+## Lesson 14 — Capability-based service design
+
+**Date:** 2026-12-10  
+**Demo:** `service-design-demo.ts` — ran successfully against Effect 4.2.1 in `node_modules`
+
+### What was demonstrated
+
+1. **Capability-based services** — One cohesive concern per service; avoids the monolithic-service anti-pattern where unrelated requirements leak into every consumer.
+2. **Service module roles** — Interface (TS shape), Service key (`Context.Service<Shape>("tag", { make })`), `layer` (exposes true dependency graph), `defaultLayer` (all dependencies wired; only when `layer` has unsatisfied requirements).
+3. **Function-form keys for runnable code** — `Context.Service<Shape>("tag", { make })` runs under plain `node`; class-form `extends Context.Service<Self, Shape>()()` is TS-only illustration.
+4. **No requirement leakage** — `Database` depends on `Config`, captured inside `Layer.effect` closure; `Layer.provide(databaseLayer, configLayer)` hides `Config` so consumers require nothing.
+5. **Optional capabilities** — `Effect.serviceOption(Cache)` returns `Option<Cache>`; branch on presence vs absence (`cacheHit: false` without cache, `cacheHit: true` with cache).
+6. **Testing in isolation** — `Layer.succeed(Service, Service.of({...}))` for complete fakes; `Layer.mock(Service)({...})` for partial fakes (unimplemented members defect).
+7. **Runnable locally** — Demo verified against installed `effect@4.2.1` using function-form services via plain `node service-design-demo.ts`.
+
+### Verified demo output
+
+| Scenario | Result |
+|---|---|
+| `program` (Database via defaultLayer) | `[postgres://localhost:5432] SELECT 1` ✓ |
+| `optionalProgram` without Cache | `{ query: "...", cacheHit: false }` ✓ |
+| `optionalProgram` with Cache | `{ query: "...", cacheHit: true }` ✓ |
+
+### New floor for future teaching
+
+The student can now design capability-based services, wire them with `defaultLayer`, hide internal dependencies with `Layer.provide`, branch on optional capabilities with `serviceOption`, and test each service in isolation. Ready for Lesson 15: layer design (constructors, resource management, layered architecture).
