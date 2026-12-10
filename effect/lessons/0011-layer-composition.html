@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 11 — Layer composition: provide vs provideMerge vs flatMap</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 11 — Beyond fundamentals</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Layer composition</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0010-services-in-depth.html"
+        >previous: services in depth</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>A layer has two sides</h2>
+    <p>
+      Every <code>Layer&lt;ROut, E, RIn&gt;</code> exposes two channels:
+    </p>
+    <ul>
+      <li><code>ROut</code> — the services it <em>provides</em></li>
+      <li><code>RIn</code> — the services it <em>requires</em> as dependencies</li>
+    </ul>
+    <p>
+      Composing layers means connecting one layer's outputs
+      (<code>ROut</code>) to another layer's inputs (<code>RIn</code>).
+      Effect gives you three tools, each with a different answer to one
+      question: <em>what happens to the dependency's services?</em>
+    </p>
+
+    <h2>1. <code>Layer.provide</code> — hide the dependency</h2>
+    <p>
+      <code>Layer.provide(dependencyLayer, selfLayer)</code> feeds
+      <code>dependencyLayer</code>'s output into <code>selfLayer</code>'s
+      requirements, then <strong>hides</strong> those services from the
+      result. Consumers only see what <code>selfLayer</code> provides.
+    </p>
+    <pre><code>const databaseLayer = Layer.effect(Database, Database.make) // requires Config
+
+// Satisfy the layer's own requirement; Config stays private
+const databaseLayerReady = Layer.provide(databaseLayer, configLayer)
+// Layer&lt;Database&gt; — requires nothing, Config is hidden</code></pre>
+    <p>
+      Use this when the dependency is an implementation detail and should not
+      leak to the rest of the program.
+    </p>
+
+    <h2>2. <code>Layer.provideMerge</code> — retain the dependency</h2>
+    <p>
+      <code>Layer.provideMerge(dependencyLayer, selfLayer)</code> does the
+      same wiring, but <strong>keeps</strong> the dependency's services
+      available in the result:
+    </p>
+    <pre><code>const userServiceLayer = Layer.effect(UserService, UserService.make) // requires Database \| Logger
+
+// Provide Database + Logger, and keep them available too
+const allServices = Layer.provideMerge(
+  userServiceLayer,
+  [databaseLayerReady, loggerLayer]
+)
+// Layer&lt;UserService \| Database \| Logger&gt;</code></pre>
+    <p>
+      Use this when consumers need both the composed service and the services
+      used to build it (for example, a <code>UserService</code> plus direct
+      <code>Database</code> access for admin queries).
+    </p>
+
+    <h2>3. <code>Layer.flatMap</code> — build a layer from output</h2>
+    <p>
+      <code>Layer.flatMap(selfLayer, f)</code> builds <code>selfLayer</code>,
+      then calls <code>f</code> with the <em>context of services it produced</em>
+      to construct a second layer dynamically:
+    </p>
+    <pre><code>const dynamicDatabaseLayer = Layer.flatMap(
+  configLayer,
+  (ctx) =>
+    Layer.effect(
+      Database,
+      Effect.gen(function* () {
+        const { dbUrl } = Context.get(ctx, Config)
+        return { query: (sql: string) => Effect.succeed(`${dbUrl}: ${sql}`) }
+      })
+    )
+)
+// Layer&lt;Database&gt; — Config was consumed while building, not exposed</code></pre>
+    <p>
+      Use this when the next layer depends on <em>values</em> produced by the
+      previous layer (a database URL, a feature flag, a tenant id), not just
+      the presence of a service.
+    </p>
+
+    <h2>How the types differ</h2>
+    <table style="width:100%;border-collapse:collapse;font-size:14px;margin-top:8px;">
+      <thead>
+        <tr style="text-align:left;border-bottom:2px solid var(--border);">
+          <th style="padding:8px;width:20%;">Tool</th>
+          <th style="padding:8px;width:30%;">Result provides</th>
+          <th style="padding:8px;width:25%;">Result requires</th>
+          <th style="padding:8px;">Best for</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>Layer.provide</code></td>
+          <td>Only <code>selfLayer</code>'s services</td>
+          <td>Self's requirements minus what the dependency provides</td>
+          <td>Hiding implementation details</td>
+        </tr>
+        <tr>
+          <td><code>Layer.provideMerge</code></td>
+          <td>Both layers' services</td>
+          <td>Self's requirements minus what the dependency provides</td>
+          <td>Keeping dependencies visible</td>
+        </tr>
+        <tr>
+          <td><code>Layer.flatMap</code></td>
+          <td>The dynamically built layer's services</td>
+          <td>Both layers' requirements combined</td>
+          <td>Layers that depend on produced values</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <strong>Order matters:</strong> a layer built with
+      <code>Layer.effect</code> can itself require services (its
+      <code>make</code> needs them). Satisfy those with
+      <code>Layer.provide</code> <em>before</em> handing the composed layer to
+      <code>Effect.provide</code>. Requirements never leave the type system.
+    </div>
+
+    <div class="win">
+      <strong>Your win:</strong> you can wire service stacks where layers
+      depend on other layers, choose whether internal services stay hidden or
+      get reused, and build layers dynamically from values produced upstream.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save as
+      <code>layers-demo.ts</code> and run <code>node layers-demo.ts</code>
+      (Node strips types automatically).
+    </p>
+    <pre><code>import { Context, Effect, Layer } from "effect"
+
+let logs: Array<string> = []
+
+interface Config {
+  readonly dbUrl: string
+  readonly logLevel: string
+}
+const Config = Context.Service<Config>("Config")
+
+const Database = Context.Service<{
+  readonly query: (sql: string) => Effect.Effect<string>
+}>("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Effect.service(Config)
+    return { query: (sql: string) => Effect.succeed(`${config.dbUrl}: ${sql}`) }
+  }),
+  fiberCached: true
+})
+
+const Logger = Context.Service<{ readonly log: (msg: string) => Effect.Effect<void> }>("Logger")
+
+const UserService = Context.Service<{
+  readonly getUser: (id: string) => Effect.Effect<{ id: string; name: string }>
+}>("UserService", {
+  make: Effect.gen(function* () {
+    const db = yield* Effect.service(Database)
+    const logger = yield* Effect.service(Logger)
+    return {
+      getUser: (id: string) =>
+        Effect.gen(function* () {
+          yield* logger.log(`Looking up user ${id}`)
+          const result = yield* db.query(`SELECT * FROM users WHERE id = ${id}`)
+          return { id, name: result }
+        })
+    }
+  })
+})
+
+const configLayer = Layer.succeed(Config, {
+  dbUrl: "postgres://localhost:5432/mydb",
+  logLevel: "debug"
+})
+const loggerLayer = Layer.succeed(Logger, {
+  log: (msg: string) => Effect.sync(() => logs.push(msg))
+})
+
+const databaseLayer = Layer.effect(Database, Database.make)   // requires Config
+const databaseLayerReady = Layer.provide(databaseLayer, configLayer) // Layer&lt;Database&gt;
+
+const userServiceLayer = Layer.effect(UserService, UserService.make) // requires Database \| Logger
+
+// 1. provide: hide Database &amp; Logger
+const userServiceHidden = Layer.provide(
+  userServiceLayer,
+  [databaseLayerReady, loggerLayer]
+)
+
+const program = Effect.gen(function* () {
+  const userService = yield* Effect.service(UserService)
+  return yield* userService.getUser("42")
+})
+
+console.log(Effect.runSync(Effect.provide(program, userServiceHidden)))
+// { id: "42", name: "postgres://...: SELECT * FROM users WHERE id = 42" }
+
+// 2. provideMerge: retain Database &amp; Logger
+const allServices = Layer.provideMerge(
+  userServiceLayer,
+  [databaseLayerReady, loggerLayer]
+)
+
+logs = []
+const programAll = Effect.gen(function* () {
+  const userService = yield* Effect.service(UserService)
+  const db = yield* Effect.service(Database)
+  const logger = yield* Effect.service(Logger)
+  yield* logger.log("About to fetch user")
+  const user = yield* userService.getUser("42")
+  return { user }
+})
+console.log(Effect.runSync(Effect.provide(programAll, allServices)))
+console.log(logs)
+// ["About to fetch user", "Looking up user 42"]
+
+// 3. flatMap: build Database dynamically from Config's value
+const dynamicDatabaseLayer = Layer.flatMap(
+  configLayer,
+  (ctx) =>
+    Layer.effect(
+      Database,
+      Effect.gen(function* () {
+        const { dbUrl } = Context.get(ctx, Config)
+        return { query: (sql: string) => Effect.succeed(`${dbUrl}: ${sql}`) }
+      })
+    )
+)
+
+const programDb = Effect.gen(function* () {
+  const db = yield* Effect.service(Database)
+  return yield* db.query("SELECT 1")
+})
+console.log(Effect.runSync(Effect.provide(programDb, dynamicDatabaseLayer)))
+// "postgres://localhost:5432/mydb: SELECT 1"</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz11">
+        <p>
+          <strong>1.</strong> Which tool keeps a dependency's services
+          available to consumers after composition?
+        </p>
+        <label><input type="radio" name="q1" value="a" /> Layer.provide hides dependency services </label>
+        <label><input type="radio" name="q1" value="b" /> Layer.flatMap builds layers dynamically </label>
+        <label><input type="radio" name="q1" value="c" /> Layer.provideMerge retains dependency services </label>
+
+        <p>
+          <strong>2.</strong> What does <code>Layer.flatMap</code>'s callback
+          receive?
+        </p>
+        <label><input type="radio" name="q2" value="a" /> The context of services produced </label>
+        <label><input type="radio" name="q2" value="b" /> All the layer's remaining requirements </label>
+        <label><input type="radio" name="q2" value="c" /> A brand new empty context </label>
+
+        <p>
+          <strong>3.</strong> Before giving a composed layer to
+          <code>Effect.provide</code>, its own requirements must be&hellip;
+        </p>
+        <label><input type="radio" name="q3" value="a" /> They can stay implicit </label>
+        <label><input type="radio" name="q3" value="b" /> They must be satisfied </label>
+        <label><input type="radio" name="q3" value="c" /> They are dropped automatically </label>
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback11" class="feedback"></div>
+    </div>
+
+    <h2>Class form (syntactic sugar)</h2>
+    <p>
+      The same services can be declared as classes — identical runtime
+      behavior, different syntax. Shown here as a TS-only illustration
+      (runnable snippets use the function form, since Node's type stripper
+      chokes on class-heritage type arguments):
+    </p>
+    <pre><code>class Database extends Context.Service<Database, {
+  readonly query: (sql: string) => Effect.Effect<string>
+}>()("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Effect.service(Config)
+    return { query: (sql: string) => Effect.succeed(`${config.dbUrl}: ${sql}`) }
+  }),
+  fiberCached: true
+}) {}</code></pre>
+
+    <h2>Next</h2>
+    <p>
+      You can now compose whole service stacks. The remaining question: what
+      if the same layer is needed in multiple places — do you rebuild it each
+      time? Lesson 12 covers <strong>layer memoization</strong> with
+      <code>MemoMap</code> so a layer is built once and shared.
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Layer.ts"
+        >Effect source — Layer.ts</a
+      > (local repo), and the
+      <a href="https://effect.website/docs/v4/api/layer"
+        >Effect v4 Layer API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+
+    <script>
+      document.getElementById("quiz11").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const answers = { q1: "c", q2: "a", q3: "b" };
+        const form = new FormData(e.target);
+        let correct = 0;
+        const total = Object.keys(answers).length;
+        for (const [name, expected] of Object.entries(answers)) {
+          if (form.get(name) === expected) correct++;
+        }
+        const fb = document.getElementById("feedback11");
+        fb.style.display = "block";
+        fb.className = "feedback " + (correct === total ? "ok" : "bad");
+        fb.textContent =
+          correct === total
+            ? "All correct — provide hides deps, provideMerge retains them, flatMap builds from output, and requirements must be satisfied before Effect.provide."
+            : `You got ${correct} of ${total}. Re-read the three tools and the type table, then try again.`;
+      });
+    </script>
+  </main>
+</html>

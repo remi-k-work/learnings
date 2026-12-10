@@ -73,6 +73,29 @@
     </tbody>
   </table>
 
+  <h2>Services &amp; layers</h2>
+  <table style="width:100%;border-collapse:collapse;font-size:14px;">
+    <thead>
+      <tr style="text-align:left;border-bottom:2px solid var(--border);">
+        <th style="padding:8px;width:30%;">Term</th>
+        <th style="padding:8px;width:40%;">Meaning</th>
+        <th style="padding:8px;">Repo source</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Context.Service</code></td><td>A service key plus a shape. Options: <code>make</code> (effect that builds the service), <code>defaultValue</code> (fallback when absent), <code>fiberCached</code> (built once per fiber). Consumed with <code>Effect.service</code> or <code>Service.use</code>.</td><td><code>packages/effect/src/Context.ts</code></td></tr>
+      <tr><td><code>Layer&lt;ROut, E, RIn&gt;</code></td><td>Describes how to acquire services. <code>ROut</code> = services provided, <code>E</code> = construction errors, <code>RIn</code> = services required as dependencies.</td><td><code>packages/effect/src/Layer.ts</code></td></tr>
+      <tr><td><code>Layer.succeed</code> / <code>Layer.sync</code> / <code>Layer.effect</code></td><td>Layer constructors: from a static value, from a lazy synchronous value, or from an effectful construction (scoped, with requirements).</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>Layer.merge</code> / <code>mergeAll</code></td><td>Combines layers concurrently: output services unioned, requirements unioned.</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>Layer.provide</code></td><td>Feeds a dependency layer's output into this layer's requirements; hides the dependency from the result.</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>Layer.provideMerge</code></td><td>Composes layers while retaining both the constructed services and the dependency services.</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>Layer.flatMap</code></td><td>Builds a new layer dynamically from the services produced by this layer.</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>MemoMap</code></td><td>Memoizes layer construction so the same layer instance is built once per scope. Created with <code>Layer.makeMemoMap</code>, shared automatically during <code>Layer.build</code>.</td><td><code>Layer.ts</code></td></tr>
+      <tr><td><code>Effect.context&lt;R&gt;()</code> / <code>Effect.contextWith(f)</code></td><td>Read the whole context as a value inside an effect, or derive an effect from it; used to inspect remaining <code>R</code> after partial provision and branch on optional services.</td><td><code>Effect.ts</code></td></tr>
+      <tr><td><code>Context.get</code> / <code>Context.getOption</code></td><td>Read one service from a context value (<code>get</code> throws <code>ServiceNotFoundError</code> if missing); <code>getOption</code> safely returns <code>Option&lt;S&gt;</code> for probing.</td><td><code>Context.ts</code></td></tr>
+    </tbody>
+  </table>
+
   <div class="callout success">
     <strong>Usage rule:</strong> Prefer <code>Option</code> for missing values and <code>Result</code> for fallible operations. Avoid <code>null</code>, <code>undefined</code>, and <code>try/catch</code> in Effect code.
   </div>

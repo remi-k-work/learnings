@@ -158,6 +158,61 @@
           <code>Scope</code>.
         </p>
       </li>
+      <li>
+        <strong
+          ><a href="lessons/0010-services-in-depth.html"
+            >Lesson 10 — Services in depth: effectful construction, fiber caching, defaults</a
+          ></strong
+        >
+        <p class="small">
+          Define services with <code>Context.Service</code> and
+          <code>make</code>, cache them per fiber with
+          <code>fiberCached</code>, fall back with <code>defaultValue</code>,
+          and satisfy a layer&rsquo;s own requirements with
+          <code>Layer.provide</code>.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0011-layer-composition.html"
+            >Lesson 11 — Layer composition: provide vs provideMerge vs flatMap</a
+          ></strong
+        >
+        <p class="small">
+          Compose service stacks: <code>Layer.provide</code> hides dependency
+          services, <code>Layer.provideMerge</code> retains them, and
+          <code>Layer.flatMap</code> builds a layer dynamically from the
+          services produced by another.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0012-layer-memoization.html"
+            >Lesson 12 — Layer memoization: MemoMap, buildWithMemoMap, forkMemoMap</a
+          ></strong
+        >
+        <p class="small">
+          Build expensive service layers once and share them with
+          <code>MemoMap</code>: explicit control via
+          <code>Layer.makeMemoMap</code>/<code>buildWithMemoMap</code>, child
+          maps via <code>forkMemoMap</code>, and the one-shot
+          <code>Layer.build</code> convenience.
+        </p>
+      </li>
+      <li>
+        <strong
+          ><a href="lessons/0013-requirements-management.html"
+            >Lesson 13 — Requirements management: context, contextWith, inspecting R</a
+          ></strong
+        >
+        <p class="small">
+          Inspect what an effect still needs: <code>Effect.context</code> reads
+          the whole context as a value, <code>Effect.contextWith</code> derives
+          an effect from it (branch on optional services), and
+          <code>Effect.provide</code> narrows <code>R</code> after partial
+          provision.
+        </p>
+      </li>
     </ul>
 
     <h2>Reference</h2>

@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lesson 10 — Services in depth: effectful construction, fiber caching, defaults</title>
+  <link rel="stylesheet" href="../assets/style.css" />
+
+  <main class="page">
+    <header>
+      <span class="tag">Lesson 10 — Beyond fundamentals</span>
+      <span class="tag">Effect FP Fundamentals</span>
+      <h1>Services in depth</h1>
+      <p class="small">
+        Tied to mission:
+        <a
+          href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+          >Functional Programming Fundamentals in the Effect ecosystem</a
+        >
+      </p>
+    </header>
+
+    <nav>
+      <strong>Course:</strong>
+      <a href="../index.html">all lessons</a> ·
+      <a href="../lessons/0009-concurrency-all-foreach-race.html"
+        >previous: concurrency</a
+      >
+      · <a href="../reference/glossary.html">reference</a> ·
+      <a
+        href="https://github.com/remi-k-work/learnings/blob/main/effect/MISSION.md"
+        >mission</a
+      >
+    </nav>
+
+    <h2>From static values to constructed services</h2>
+    <p>
+      Lesson 7 introduced services with <code>Layer.succeed</code>, which wraps
+      an already-built value. Real services aren't static: they connect to a
+      database, read configuration, or open a connection. Effect lets a service
+      declare <em>how it is built</em> through <code>make</code> — an effect
+      that constructs the service. Whatever <code>make</code> needs becomes
+      that layer's requirement (<code>RIn</code>), so dependencies stay typed
+      instead of implicit.
+    </p>
+
+    <h2>1. Define a service with <code>make</code></h2>
+    <p>
+      A service is a key plus a shape. The function form of
+      <code>Context.Service</code> accepts an options object with
+      <code>make</code>:
+    </p>
+    <pre><code>import { Context, Effect, Layer } from "effect"
+
+interface Config {
+  readonly apiKey: string
+  readonly baseUrl: string
+}
+
+const Config = Context.Service<Config>("Config")
+
+let constructions = 0
+
+const Database = Context.Service<{
+  readonly query: (sql: string) => Effect.Effect<string>
+}>("Database", {
+  make: Effect.gen(function* () {
+    constructions += 1
+    const config = yield* Effect.service(Config)
+    return {
+      query: (sql: string) => Effect.succeed(`${config.baseUrl}: ${sql}`)
+    }
+  }),
+  fiberCached: true
+})</code></pre>
+    <p>
+      <code>Database.make</code> is an effect that needs <code>Config</code>,
+      so a layer built from <code>Database.make</code> requires
+      <code>Config</code> in its <code>RIn</code> channel. That requirement is
+      tracked in the type — you cannot forget to wire it.
+    </p>
+
+    <h2>2. Build and wire the layer</h2>
+    <p>
+      <code>Layer.effect(Database, Database.make)</code> builds a layer that
+      provides <code>Database</code> and requires <code>Config</code>. Feed
+      <code>Config</code> into the layer with <code>Layer.provide</code>, which
+      hides the dependency from callers:
+    </p>
+    <pre><code>const liveConfig = Layer.succeed(Config, {
+  apiKey: "sk-123",
+  baseUrl: "postgres://localhost:5432/mydb"
+})
+
+const databaseLayer = Layer.effect(Database, Database.make)
+
+// Provide the layer's own requirement, hiding Config from consumers
+const databaseLayerReady = Layer.provide(databaseLayer, liveConfig)
+// databaseLayerReady: Layer<Database> — requires nothing</code></pre>
+
+    <h2>3. Consume the service</h2>
+    <p>
+      Inside an effect, ask for the service with
+      <code>Effect.service(Database)</code>:
+    </p>
+    <pre><code>const program = Effect.gen(function* () {
+  const db = yield* Effect.service(Database)
+  return yield* db.query("SELECT * FROM users")
+})
+
+const runnable = Effect.provide(program, databaseLayerReady)
+
+Effect.runSync(runnable)
+// => "postgres://localhost:5432/mydb: SELECT * FROM users"</code></pre>
+    <p>
+      Services also offer <code>Database.use(f)</code> and
+      <code>Database.useSync(f)</code> — handy when you don't need
+      <code>Effect.gen</code>:
+    </p>
+    <pre><code>const oneQuery = Database.use((db) => db.query("SELECT 1"))
+Effect.runSync(Effect.provide(oneQuery, databaseLayerReady))</code></pre>
+
+    <h2>4. <code>fiberCached: true</code> — build once per fiber</h2>
+    <p>
+      With <code>fiberCached: true</code>, the service value is constructed
+      once per fiber and shared everywhere that fiber asks for it. Without it,
+      each build may reconstruct it:
+    </p>
+    <pre><code>const shared = Effect.gen(function* () {
+  const db1 = yield* Effect.service(Database)
+  const db2 = yield* Effect.service(Database)
+  return db1 === db2 // true — same instance across the fiber
+})
+
+Effect.runSync(Effect.provide(shared, databaseLayerReady)) // => true
+console.log(constructions) // => 1 — Database.make ran once for the whole fiber</code></pre>
+    <p>
+      Use <code>fiberCached</code> for expensive, stateless service instances
+      (connection pools, clients). Don't use it for per-request state.
+    </p>
+
+    <h2>5. <code>defaultValue</code> — a fallback when nothing is provided</h2>
+    <p>
+      A service can declare a <code>defaultValue</code>, so consuming it works
+      with no layer at all:
+    </p>
+    <pre><code>const LogLevel = Context.Service<{ readonly level: string }>("LogLevel", {
+  defaultValue: () => ({ level: "info" })
+})
+
+Effect.runSync(
+  Effect.gen(function* () {
+    return yield* Effect.service(LogLevel)
+  })
+)
+// => { level: "info" } — no layer required</code></pre>
+
+    <div class="callout">
+      <strong>Key idea:</strong> <code>make</code> lets a service declare how
+      it is built and what it needs; <code>Layer.effect</code> turns that into
+      a layer; <code>Layer.provide</code> satisfies a layer's own requirements
+      while hiding them. <code>fiberCached</code> shares one instance per
+      fiber; <code>defaultValue</code> provides a fallback. Requirements stay
+      in the type system — never implicit.
+    </div>
+
+    <div class="win">
+      <strong>Your win:</strong> you can define services whose values are
+      constructed effectfully with declared dependencies, compose layers that
+      satisfy each other's requirements, and run typed programs without manual
+      argument threading.
+    </div>
+
+    <h2>Try it locally</h2>
+    <p>
+      Effect 4.2.1 is installed in this workspace's
+      <code>node_modules</code>. Save the snippets above as
+      <code>services-demo.ts</code> and run <code>node services-demo.ts</code>
+      (Node 22.6+ strips TypeScript types automatically).
+    </p>
+    <pre><code>import { Context, Effect, Layer } from "effect"
+
+interface Config {
+  readonly apiKey: string
+  readonly baseUrl: string
+}
+
+const Config = Context.Service<Config>("Config")
+
+const Database = Context.Service<{
+  readonly query: (sql: string) => Effect.Effect<string>
+}>("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Effect.service(Config)
+    return { query: (sql: string) => Effect.succeed(`${config.baseUrl}: ${sql}`) }
+  }),
+  fiberCached: true
+})
+
+const liveConfig = Layer.succeed(Config, {
+  apiKey: "sk-123",
+  baseUrl: "postgres://localhost:5432/mydb"
+})
+
+const databaseLayer = Layer.provide(
+  Layer.effect(Database, Database.make),
+  liveConfig
+)
+
+const program = Effect.gen(function* () {
+  const db = yield* Effect.service(Database)
+  return yield* db.query("SELECT 1")
+})
+
+console.log(Effect.runSync(Effect.provide(program, databaseLayer)))
+// => "postgres://localhost:5432/mydb: SELECT 1"</code></pre>
+
+    <div class="quiz">
+      <h3>Quick check</h3>
+      <form id="quiz10">
+        <p>
+          <strong>1.</strong> When is a service built with
+          <code>fiberCached: true</code> constructed?
+        </p>
+        <label><input type="radio" name="q1" value="a" /> On every use </label>
+        <label><input type="radio" name="q1" value="b" /> Once per fiber </label>
+        <label><input type="radio" name="q1" value="c" /> Once per program </label>
+
+        <p>
+          <strong>2.</strong> Which function feeds a layer's output services
+          into another layer's requirements?
+        </p>
+        <label><input type="radio" name="q2" value="a" /> Layer.merge </label>
+        <label><input type="radio" name="q2" value="b" /> Layer.flatMap </label>
+        <label><input type="radio" name="q2" value="c" /> Layer.provide </label>
+
+        <p>
+          <strong>3.</strong> What does a service's <code>defaultValue</code>
+          allow?
+        </p>
+        <label><input type="radio" name="q3" value="a" /> Run without any layer </label>
+        <label><input type="radio" name="q3" value="b" /> Fail without any layer </label>
+        <label><input type="radio" name="q3" value="c" /> Build without any layer </label>
+
+        <button type="submit">Check answers</button>
+      </form>
+      <div id="feedback10" class="feedback"></div>
+    </div>
+
+    <h2>Class form (syntactic sugar)</h2>
+    <p>
+      The same service can be written as a class — identical runtime behavior,
+      just different syntax:
+    </p>
+    <pre><code>class Database extends Context.Service<Database, {
+  readonly query: (sql: string) => Effect.Effect<string>
+}>()("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Effect.service(Config)
+    return {
+      query: (sql: string) => Effect.succeed(`${config.baseUrl}: ${sql}`)
+    }
+  }),
+  fiberCached: true
+}) {}</code></pre>
+    <p>
+      Type helpers <code>Context.Service.Shape</code> and
+      <code>Context.Service.Identifier</code> extract the service's shape and
+      key from a service key.
+    </p>
+
+    <h2>Next</h2>
+    <p>
+      Now that a single layer can provide and require services, the next step
+      is composing whole service stacks: hiding internal dependencies with
+      <code>Layer.provide</code>, keeping them visible with
+      <code>Layer.provideMerge</code>, and building layers dynamically from
+      their output with <code>Layer.flatMap</code>. That is Lesson 11.
+    </p>
+
+    <hr />
+    <p class="small">
+      <strong>Primary source:</strong>
+      <a href="../../.repos/effect/packages/effect/src/Context.ts"
+        >Effect source — Context.ts</a
+      >,
+      <a href="../../.repos/effect/packages/effect/src/Layer.ts"
+        >Layer.ts</a
+      > (local repo), and the
+      <a href="https://effect.website/docs/v4/api/context"
+        >Effect v4 Context API reference</a
+      >.
+    </p>
+    <p class="small">
+      <strong>Stuck or curious?</strong> Ask me follow-up questions — I'm your
+      teacher and can clarify anything unclear. You can also bring questions to
+      the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
+    </p>
+
+    <script>
+      document.getElementById("quiz10").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const answers = { q1: "b", q2: "c", q3: "a" };
+        const form = new FormData(e.target);
+        let correct = 0;
+        const total = Object.keys(answers).length;
+        for (const [name, expected] of Object.entries(answers)) {
+          if (form.get(name) === expected) correct++;
+        }
+        const fb = document.getElementById("feedback10");
+        fb.style.display = "block";
+        fb.className = "feedback " + (correct === total ? "ok" : "bad");
+        fb.textContent =
+          correct === total
+            ? "All correct — fiberCached services build once per fiber, Layer.provide feeds a layer's requirements, defaultValue runs without a layer."
+            : `You got ${correct} of ${total}. Re-read "Build and wire the layer", "fiberCached", and "defaultValue", then try again.`;
+      });
+    </script>
+  </main>
+</html>

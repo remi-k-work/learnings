@@ -9,3 +9,5 @@ Decisions so far:
 - Lesson 1: the Effect type `Effect<A, E, R>`, laziness, `Effect.succeed`/`Effect.fail`, `Effect.map`, `Effect.flatMap`, `.pipe()`, and running with `Effect.runSync`.
 - Effect 4.x replaces the classic `Either` with `Result` (`Success` / `Failure`) — teach Result, not Either.
 - Option = `None` / `Some`; avoid null/undefined.
+- Lesson 10 (services deep dive): runnable demos use `node file.ts` (Node strips types). Avoid class-heritage type arguments (`extends Context.Service<...>()`) in snippets that must run under plain `node` — Node's type stripper chokes on them; show class form as TS-only illustration, use function form for runnable code.
+- Layer requirements matter: a layer built with `Layer.effect` can itself require services (its `make` needs them); satisfy with `Layer.provide` before `Effect.provide`.
