@@ -1,46 +1,33 @@
 <!DOCTYPE html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Learning Workspace — Effect FP Fundamentals</title>
-<link rel="stylesheet" href="effect/assets/style.css">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Effect Services &amp; Layers — Lessons</title>
+<link rel="stylesheet" href="assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Course · Effect v4</p>
+<h1>Effect Services &amp; Layers</h1>
+<p class="muted">A short, self-paced series on dependency management in Effect — built from the official v4 docs and the Effect source. Best read in order.</p>
 
-<main class="page">
-  <header>
-    <h1>Learning Workspace</h1>
-    <p>Functional programming fundamentals and how they're used in the Effect ecosystem.</p>
-    <p class="small">Each subject lives in its own workspace folder so missions, lessons, and records stay isolated.</p>
-  </header>
+<h2>Lessons</h2>
+<ul class="lesson-list">
+  <li><a href="lessons/0001-reading-the-layer-type.html"><span class="num">LESSON 01</span>Reading the Layer type — <code>Layer&lt;Out, Error, In&gt;</code>, requirement leakage, unions of requirements</a></li>
+  <li><a href="lessons/0002-merging-vs-composing-layers.html"><span class="num">LESSON 02</span>Wiring the graph — merge vs provide vs provideMerge, and the layered app pattern</a></li>
+  <li><a href="lessons/0003-layer-memoization.html"><span class="num">LESSON 03</span>Layer memoization — reference identity, global vs local provide, <code>Layer.fresh</code>, MemoMap</a></li>
+  <li><a href="lessons/0004-defining-services-the-official-way.html"><span class="num">LESSON 04</span>Defining services the official v4 way — <code>Context.Service</code> with <code>make</code>, static <code>layer</code> / <code>layerWithoutDependencies</code></a></li>
+  <li><a href="lessons/0005-default-services-and-references.html"><span class="num">LESSON 05</span>Default services &amp; <code>Context.Reference</code> — the five free services, overriding them in tests</a></li>
+  <li><a href="lessons/0006-capstone-wiring-a-multi-service-app.html"><span class="num">LESSON 06</span>Capstone — wiring a multi-service app end-to-end (baked layers vs root assembly)</a></li>
+</ul>
 
-  <nav>
-    <a href="effect/">effect workspace</a>
-  </nav>
+<h2>References</h2>
+<ul class="lesson-list">
+  <li><a href="reference/layers-quick-reference.html"><span class="num">REFERENCE</span>Layers Quick Reference — constructors, composition, memoization, naming</a></li>
+</ul>
 
-  <h2>Effect — FP Fundamentals</h2>
-  <ul>
-    <li>
-      <strong><a href="effect/index.html">Effect workspace home</a></strong>
-    </li>
-    <li>
-      <strong><a href="effect/lessons/0001-your-first-effect.html">Lesson 1 — Your first Effect: lazy, typed, composable</a></strong>
-      <p class="small">The <code>Effect&lt;A, E, R&gt;</code> type, laziness, <code>Effect.succeed</code>, <code>Effect.map</code>, <code>Effect.flatMap</code>, <code>.pipe()</code>, and <code>Effect.runSync</code>.</p>
-    </li>
-    <li>
-      <strong><a href="effect/lessons/0002-modeling-missing-values-with-option.html">Lesson 2 — Missing values, modeled with Option</a></strong>
-      <p class="small"><code>Option.some</code> / <code>Option.none</code>, <code>Option.getOrElse</code>, <code>Option.map</code>, <code>Option.flatMap</code> — no <code>null</code> or <code>undefined</code>.</p>
-    </li>
-  </ul>
-
-  <h2>Reference</h2>
-  <ul>
-    <li><strong><a href="effect/reference/glossary.html">Glossary</a></strong> — compressed cheat sheet of core types.</li>
-  </ul>
-
-  <h2>About this course</h2>
-  <p>
-    Source of truth for Effect is the local repo at <code>.repos\effect</code> (Effect 4.2.1). Each lesson links to the primary source file and the Effect v4 API reference.
-  </p>
-  <p class="small">
-    <strong>Stuck or curious?</strong> Ask follow-up questions — I'm your teacher. You can also bring questions to the <a href="https://discord.gg/effect-ts">Effect Discord</a> community.
-  </p>
+<footer>Built with the teach skill · Source: effect.website v4 docs + local Effect checkout</footer>
 </main>
+</body>
+</html>

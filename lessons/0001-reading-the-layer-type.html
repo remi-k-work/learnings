@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 1 — Reading the Layer Type · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 1</p>
+<h1>Reading the Layer type</h1>
+<p class="muted">Goal: look at <code>Layer&lt;Out, Error, In&gt;</code> and know exactly what it promises — and why service methods must never carry requirements.</p>
+
+<h2>1. A Layer is a constructor, not a service</h2>
+<div class="diagram">        ┌─── The service(s) this layer BUILDS
+        │                ┌─── Errors that can occur during CONSTRUCTION
+        │                │              ┌─── Dependencies needed to build it
+        ▼                ▼              ▼
+Layer&lt;RequirementsOut, Error, RequirementsIn&gt;</div>
+<p>A <code>Layer</code> is a <em>blueprint for constructing services</em>. It is not the service itself, and its <code>Error</code> channel is <em>not</em> the service's error channel — construction errors and runtime errors live in different places. <a href="https://effect.website/docs/v4/requirements-management/layers.md">[docs]</a></p>
+
+<h2>2. The leak that layers exist to prevent</h2>
+<p>If a service method declares its own requirements, every caller — including tests — must satisfy them:</p>
+<pre><code>class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) =>
+    Effect&lt;unknown, never, Config | Logger&gt;  // ❌ leaked!
+}&gt;()("Database") {}</code></pre>
+<p>Now even a trivial unit test of <code>query</code> needs <code>Config</code> and <code>Logger</code> in scope. The fix: dependencies are injected at <em>construction</em> time via a layer, so the method signature stays <code>Effect&lt;unknown&gt;</code> — the <code>Requirements</code> parameter is <code>never</code>. <a href="https://effect.website/docs/v4/requirements-management/layers.md">[docs]</a></p>
+<div class="callout"><strong>Rule of thumb:</strong> service methods should have <code>Requirements = never</code>. Dependencies belong in the layer, not the interface.</div>
+
+<h2>3. Reading a real signature</h2>
+<pre><code>// Layer&lt;Database, never, Config | Logger&gt;
+const DatabaseLive = Layer.effect(
+  Database,
+  Effect.gen(function* () {
+    const config = yield* Config    // ← requirements appear here, at build time
+    const logger = yield* Logger
+    return Database.of({ query: (sql) => /* ... */ })
+  })
+)</code></pre>
+<ul>
+<li><code>Database</code> — what you get out</li>
+<li><code>never</code> — construction cannot fail</li>
+<li><code>Config | Logger</code> — what must be provided <em>before</em> this layer can build</li>
+</ul>
+<p>Requirements form a <strong>union</strong>: every dependency is named. Providing the layer subtracts them from the outer requirement set.</p>
+
+<h2>4. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. The middle type parameter of <code>Layer&lt;Out, E, In&gt;</code> is…</p>
+  <button class="opt">Errors during service usage</button>
+  <button class="opt">Errors during layer construction</button>
+  <button class="opt">Requirements for layer construction</button>
+  <button class="opt">Services the layer produces</button>
+  <div class="feedback"></div>
+</div>
+<div class="quiz" data-answer="0">
+  <p class="q">2. <code>Layer&lt;Database, never, Config | Logger&gt;</code> tells you…</p>
+  <button class="opt">Database needs Config and Logger</button>
+  <button class="opt">Database yields Config and Logger</button>
+  <button class="opt">Config and Logger need Database</button>
+  <button class="opt">Database builds with no inputs</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. Service methods with their own requirements are bad because…</p>
+  <button class="opt">It prevents layer construction entirely</button>
+  <button class="opt">It breaks Effect runtime guarantees</button>
+  <button class="opt">It leaks implementation into interface</button>
+  <button class="opt">It forces synchronous service methods</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. <code>Layer.merge(A, B)</code> produces requirements equal to…</p>
+  <button class="opt">Intersection of both requirements</button>
+  <button class="opt">Requirements of the left side</button>
+  <button class="opt">Requirements of the right side</button>
+  <button class="opt">Union of both requirements</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>5. Primary source</h2>
+<p>Read the first half of <a href="https://effect.website/docs/v4/requirements-management/layers.md">Effect docs — Managing Layers</a> (up to "Combining Layers"). It is short and matches this lesson exactly.</p>
+
+<p>Companion reference: <a href="../reference/layers-quick-reference.html">Layers Quick Reference</a>. Next lesson: merge vs <code>provide</code> vs <code>provideMerge</code> — wiring the graph.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything that's unclear — e.g. "why is construction error separate from the service error channel?" is a great next question.</div>
+
+<footer>Lesson 1 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1)</footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 5 — Default Services &amp; Context.Reference · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 5</p>
+<h1>Default services &amp; <code>Context.Reference</code></h1>
+<p class="muted">Goal: understand why <code>Clock</code>, <code>Console</code>, <code>Random</code>… never show up in your requirements — and how to override them (globally for a test, or app-wide) with <code>Context.Reference</code>. Builds on <a href="0004-defining-services-the-official-way.html">Lesson 4</a>.</p>
+
+<h2>1. The five free services</h2>
+<p>Effect ships live implementations of five services that are available <em>without any layer</em>:</p>
+<table>
+<tr><th>Service</th><th>What it gives you</th></tr>
+<tr><td><code>Clock</code></td><td>Current time, sleeps, timestamps</td></tr>
+<tr><td><code>ConfigProvider</code></td><td>Where config is read from (defaults to <code>fromEnv()</code>)</td></tr>
+<tr><td><code>Console</code></td><td><code>log</code>, <code>error</code>, grouped output, …</td></tr>
+<tr><td><code>Random</code></td><td>Seeded-capable random numbers</td></tr>
+<tr><td><code>Tracer</code></td><td>Spans and tracing for observability</td></tr>
+</table>
+<p>That's why this compiles with <code>never</code> requirements:</p>
+<pre><code>const program = Effect.gen(function* () {
+  const now = yield* Clock.currentTimeMillis
+  yield* Console.log(`started at ${now}`)
+})
+// Effect&lt;void, never, never&gt;</code></pre>
+<p>No layer, no <code>provide</code> — the services are just <em>there</em>. <a href="https://effect.website/docs/v4/requirements-management/default-services.md">[docs]</a></p>
+
+<h2>2. The trick: <code>Context.Reference</code></h2>
+<p>Default services aren't magic and they aren't layers. Each is a <strong><code>Context.Reference</code></strong> — a service key factory with a lazily-computed, cached <code>defaultValue</code>. When the runtime looks the key up and finds nothing in the context, it falls back to the reference's default:</p>
+<pre><code>const Clock = Context.Reference&lt;Clock&gt;("effect/Clock", {
+  defaultValue: () => liveClock,  // lazily created, then cached
+})</code></pre>
+<p>Consequences you can rely on:</p>
+<ul>
+<li>Requirements stay <code>never</code> — an absent reference is not a type-level requirement.</li>
+<li>Overrides are scoped: providing one only affects the effect you provide it to (and its children), not the whole process.</li>
+<li>The default is computed once and cached on the reference itself.</li>
+</ul>
+<p>You can define your own app-wide defaults the same way:</p>
+<pre><code>const FeatureFlags = Context.Reference&lt;FeatureFlags&gt;("app/FeatureFlags", {
+  defaultValue: () =&gt; ({ newCheckout: false }),
+})</code></pre>
+
+<h2>3. Overriding in tests</h2>
+<p><code>Effect.provideService</code> swaps a default service for just that effect:</p>
+<pre><code>const program = Effect.gen(function* () {
+  console.log(yield* Random.next)
+})
+
+// Unpredictable:
+Effect.runSync(program)
+// Deterministic:
+Effect.runSync(program.pipe(Random.withSeed("myseed")))</code></pre>
+<p>Useful overrides, all verified against 4.2.1:</p>
+<table>
+<tr><th>Service</th><th>Override recipe</th></tr>
+<tr><td><code>Random</code></td><td><code>program.pipe(Random.withSeed("seed"))</code></td></tr>
+<tr><td><code>ConfigProvider</code></td><td><code>Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({ PORT: 8080 }))</code> — or <code>fromEnv({ env, pathDelim })</code>; there's also a <code>ConfigProvider.layer</code></td></tr>
+<tr><td><code>Clock</code></td><td><code>TestClock.layer</code> from <code>effect/testing</code>, then <code>TestClock.adjust(duration)</code> / <code>TestClock.setTime(ts)</code> to advance time explicitly</td></tr>
+<tr><td><code>Console</code></td><td><code>TestConsole.layer</code> from <code>effect/testing</code>; inspect via <code>TestConsole.logLines</code> (also <code>errorLines</code>, <code>warnLines</code>, …)</td></tr>
+<tr><td><code>Tracer</code></td><td>Provide your own <code>Tracer</code> implementation via <code>provideService</code> (no dedicated test helper shipped)</td></tr>
+</table>
+<pre><code>import { TestClock, TestConsole } from "effect/testing"
+
+const test = Effect.gen(function* () {
+  yield* Effect.sleep("1 hour")     // doesn't actually wait
+  yield* Console.log("done")
+}).pipe(
+  Effect.provide(TestClock.layer),
+  Effect.provide(TestConsole.layer),
+)</code></pre>
+<div class="callout"><strong>Scope reminder:</strong> provideService-style overrides are lexical to the effect you call them on — a sibling branch of your program never sees them. That's the deliberate difference from mutating a global.</div>
+
+<h2>4. Check yourself</h2>
+
+<div class="quiz" data-answer="3">
+  <p class="q">1. <code>Clock</code> and friends are exposed to effects as…</p>
+  <button class="opt">Context.Service classes requiring layer</button>
+  <button class="opt">Layers prebuilt by runtime</button>
+  <button class="opt">Global singletons without context</button>
+  <button class="opt">Context.Reference values with defaults</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. Overriding a default via <code>provideService</code> applies to…</p>
+  <button class="opt">the entire running process</button>
+  <button class="opt">only the provided effect</button>
+  <button class="opt">all fibers in runtime</button>
+  <button class="opt">the global service registry</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. To make <code>Random</code> deterministic in a test, use…</p>
+  <button class="opt">Effect.provideService providing Random</button>
+  <button class="opt">Random.Test service from testing</button>
+  <button class="opt">Random.withSeed with any seed</button>
+  <button class="opt">ConfigProvider.fromUnknown test config</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">4. In v4, <code>TestClock</code> lives in…</p>
+  <button class="opt">the effect/testing module namespace</button>
+  <button class="opt">the effect main TestClock</button>
+  <button class="opt">the platform-node testing package</button>
+  <button class="opt">effect/Clock module as test</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>5. Primary source</h2>
+<p><a href="https://effect.website/docs/v4/requirements-management/default-services.md">Effect docs — Default Services</a>. For the test doubles, read the <code>effect/testing</code> module in your local checkout (<code>packages/effect/src/testing/</code>) — it's short and authoritative.</p>
+
+<div class="callout">Questions? Try asking: "when should I define my own Reference instead of a Service?" or "how do TestClock and TestConsole compose with vitest?" Next up could be the capstone — wiring a multi-service app end-to-end.</div>
+
+<footer>Lesson 5 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>

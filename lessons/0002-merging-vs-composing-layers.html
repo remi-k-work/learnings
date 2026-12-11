@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 2 — Merge vs Provide vs ProvideMerge · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 2</p>
+<h1>Wiring the graph: merge, provide, provideMerge</h1>
+<p class="muted">Goal: choose the right combinator by reading its type — not by making the compiler stop complaining. Builds on <a href="0001-reading-the-layer-type.html">Lesson 1</a>.</p>
+
+<h2>1. The three combinators, precisely</h2>
+<div class="diagram">Layer.merge(A, B)        →  Out: A | B        In: A's In | B's In
+Layer.provide(inner, outer) →  Out: inner's Out  In: outer's In   (outer's Out hidden)
+Layer.provideMerge(i, o)  →  Out: inner | outer  In: outer's In   (outer's Out kept)</div>
+
+<p><code>merge</code> is <strong>parallel</strong>: both layers coexist, and neither feeds the other. <code>provide</code> is <strong>sequential</strong>: outer builds first, its output is consumed by inner and then hidden. <code>provideMerge</code> is sequential like <code>provide</code>, but the outer output stays in the result. <a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">[docs]</a></p>
+
+<h2>2. The classic mistake</h2>
+<pre><code>// ❌ merge does NOT wire LoggerLive's Config requirement
+const AppConfigLive = Layer.merge(ConfigLive, LoggerLive)
+//    Layer&lt;Config | Logger, never, Config&gt;   ← Config still required!
+
+// ✅ provide satisfies the merged layer's requirement
+const AppConfigLive = Layer.merge(ConfigLive, LoggerLive).pipe(
+  Layer.provide(ConfigLive)
+)
+//    Layer&lt;Config | Logger, never, never&gt;</code></pre>
+<div class="callout"><strong>Cleaner alternative:</strong> skip the merge entirely and wire the dependent directly — <code>Layer.provide(LoggerLive, ConfigLive)</code>. Reach for <code>merge</code> only when you want both outputs exposed side-by-side.</div>
+
+<h2>3. provide vs provideMerge</h2>
+<pre><code>const db = DatabaseLive.pipe(Layer.provide(ConfigLive))
+// Layer&lt;Database&gt;              — Config is gone, hidden
+
+const dbWithConfig = DatabaseLive.pipe(Layer.provideMerge(ConfigLive))
+// Layer&lt;Database | Config&gt;     — Config still available downstream</code></pre>
+<p>Use <code>provideMerge</code> only when <em>downstream</em> layers intentionally need the dependency's output too — e.g. test stacks where several services all want <code>Config</code>. Otherwise prefer <code>provide</code>; keeping everything visible leaks authority and makes the graph harder to reason about. <a href="../reference/layers-quick-reference.html">Quick reference</a></p>
+
+<h2>4. A full app graph</h2>
+<pre><code>const InfraLive = Layer.mergeAll(ConfigLive, DatabaseLive, CacheLive).pipe(
+  Layer.provide(ConfigLive),          // satisfies Database + Cache's Config need
+)
+
+const DomainLive = Layer.mergeAll(PaymentDomainLive, OrderDomainLive).pipe(
+  Layer.provide(InfraLive),
+)
+
+const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
+  Layer.provide(DomainLive),
+)</code></pre>
+<p>Read each line as: <em>"these layers run in parallel; then feed them the layer that satisfies their shared needs."</em> Infrastructure → domain → application. <a href="https://effect.website/docs/v4/requirements-management/layers.md">[docs]</a></p>
+
+<h2>5. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Layer.merge(A, B)</code> produces an output of…</p>
+  <button class="opt">Only the left output</button>
+  <button class="opt">Only the right output</button>
+  <button class="opt">Union of both outputs</button>
+  <button class="opt">Intersection of outputs</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. After <code>Layer.provide(DatabaseLive, ConfigLive)</code>, the Config service…</p>
+  <button class="opt">No, it stays hidden</button>
+  <button class="opt">Yes, it stays visible</button>
+  <button class="opt">Only during layer build</button>
+  <button class="opt">Only in development mode</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>Layer.provideMerge(inner, outer)</code> requires…</p>
+  <button class="opt">Inner's requirements only</button>
+  <button class="opt">Union of both requirements</button>
+  <button class="opt">Intersection of requirements</button>
+  <button class="opt">Outer's requirements only</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. Reach for <code>provideMerge</code> when…</p>
+  <button class="opt">Hiding dependencies from all consumers</button>
+  <button class="opt">Downstream code needs both services</button>
+  <button class="opt">Making layers build more quickly</button>
+  <button class="opt">Removing errors from construction</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>6. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers</a> sections "Combining Layers" through "ProvideMerge" — it uses exactly the Config/Logger/Database example above.</p>
+
+<div class="callout">Questions? Ask anything — e.g. "why doesn't merge wire dependencies?" or "when would I ever want provideMerge in production?" Good next lesson: memoization — when a layer builds once vs many times.</div>
+
+<footer>Lesson 2 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>

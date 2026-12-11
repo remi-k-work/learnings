@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 4 — Defining Services the Official v4 Way · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 4</p>
+<h1>Defining services the official v4 way</h1>
+<p class="muted">Goal: write a service the way the v4 docs teach it — <code>Context.Service</code> with a <code>make</code> effect, plus static <code>layer</code> / <code>layerWithoutDependencies</code> fields. Builds on <a href="0003-layer-memoization.html">Lesson 3</a>.</p>
+
+<h2>1. The whole pattern in one class</h2>
+<pre><code>class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
+  make: Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    const lookup = (key: string) =&gt; fs.readFileString(`cache/${key}`)
+    return { lookup } as const
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make).pipe(
+    Layer.provide(NodeFileSystem.layer),   // dependencies baked in
+  )
+  static readonly layerWithoutDependencies = Layer.effect(this, this.make)
+}</code></pre>
+<p>Four pieces, each with one job:</p>
+<ul>
+<li><code>Context.Service&lt;Cache&gt;()("app/Cache", { make })</code> — the key <em>and</em> the constructor, declared in one place. The identifier (<code>"app/Cache"</code>) is the runtime identity; keep it unique (a path-like name works well).</li>
+<li><code>make</code> — an ordinary <code>Effect</code> describing how to build the service. Whatever it yields from the environment becomes the layer's requirements.</li>
+<li><code>static layer</code> — <code>make</code> wired to its dependencies; ready to drop into an app.</li>
+<li><code>static layerWithoutDependencies</code> — <code>make</code> alone; requirements surface in the type so tests can inject doubles.</li>
+</ul>
+<p>Note there is <strong>no <code>Shape</code> type parameter</strong> here — TypeScript infers the service shape from what <code>make</code> returns. <a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">[docs]</a></p>
+
+<h2>2. Reading the two statics' types</h2>
+<div class="diagram">Cache.layer                    Layer&lt;Cache&gt;
+Cache.layerWithoutDependencies Layer&lt;Cache, never, FileSystem&gt;</div>
+<p>Same <code>make</code>, two wiring options. <code>layer</code> is the production default; <code>layerWithoutDependencies</code> is the seam for tests. This is why the docs name them so explicitly — there is no ambiguity about which one hides requirements.</p>
+<div class="callout"><strong>Naming note:</strong> older Effect code (and our scratchpad notes) used <code>defaultLayer</code> for the fully-wired variant and an empty class body. The official v4 docs standardized on <code>layer</code> / <code>layerWithoutDependencies</code> via <code>make:</code> — one source of truth for construction, two static fields for wiring. Prefer this; it's what the docs, and now this course, teach.</div>
+
+<h2>3. What <code>make</code> can be</h2>
+<table>
+<tr><th>Style</th><th>When to use</th></tr>
+<tr><td><code>Effect.succeed({...})</code></td><td>Plain constant implementation, no construction work</td></tr>
+<tr><td><code>Effect.sync(() =&gt; ...)</code></td><td>Synchronous constructor (e.g. wrap an existing value)</td></tr>
+<tr><td><code>Effect.gen(function* () { ... })</code></td><td>Needs other services, or any async/effectful setup — the common case</td></tr>
+<tr><td><code>Effect.acquireRelease</code> / <code>Effect.addFinalizer</code> inside <code>Effect.gen</code></td><td>Scoped resource (connections, servers) — the layer manages the lifecycle; no separate <code>Scope</code> requirement leaks out</td></tr>
+</table>
+<p>Scoped example — the layer acquires and releases, consumers never see a <code>Scope</code> requirement:</p>
+<pre><code>class Pool extends Context.Service&lt;Pool&gt;()("app/Pool", {
+  make: Effect.gen(function* () {
+    const resource = yield* Effect.acquireRelease(
+      Console.log("Acquiring...").pipe(Effect.as("pool")),
+      () =&gt; Console.log("Releasing..."),
+    )
+    yield* Effect.addFinalizer(() =&gt; Console.log("Shutting down"))
+    return { resource }
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}</code></pre>
+<p>Since <code>layer</code> manages the lifecycle itself, it does <strong>not</strong> carry <code>Scope</code> as a requirement. <a href="https://effect.website/docs/v4/requirements-management/layers.md#alternative-ways-to-construct-make">[docs]</a></p>
+
+<h2>4. Testing: two seams, pick per test</h2>
+<p><strong>Seam A — swap the dependency, keep the real service.</strong> Provide <code>layerWithoutDependencies</code>, then provide a fake filesystem:</p>
+<pre><code>const FileSystemTest = FileSystem.layerNoop({
+  readFileString: () => Effect.succeed("File Content..."),
+})
+
+const runnable = program.pipe(
+  Effect.provide(Cache.layerWithoutDependencies),
+  Effect.provide(FileSystemTest),
+)</code></pre>
+<p><strong>Seam B — mock the service itself.</strong> Skip layers entirely and provide a hand-written implementation with <code>Cache.of({...})</code> + <code>Effect.provideService</code>. Right when you don't care about construction at all:</p>
+<pre><code>const runnable = program.pipe(
+  Effect.provideService(Cache, Cache.of({
+    lookup: () => Effect.succeed("Cache Content..."),
+  })),
+)</code></pre>
+<div class="callout"><strong>Rule of thumb:</strong> Seam A tests the real construction logic with fake infrastructure; Seam B tests the consumer against a stub. Prefer A when construction is where bugs live; B for pure consumer tests.</div>
+
+<h2>5. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. In the official v4 pattern, service construction logic lives in…</p>
+  <button class="opt">the static layer field</button>
+  <button class="opt">the make configuration field</button>
+  <button class="opt">the of constructor helper</button>
+  <button class="opt">the class body fields</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. <code>layerWithoutDependencies</code> produces a layer that…</p>
+  <button class="opt">bundles all dependencies inside</button>
+  <button class="opt">ignores declared requirements entirely</button>
+  <button class="opt">requires deps provided externally</button>
+  <button class="opt">produces no service implementation</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. A scoped resource acquired inside <code>make</code> is released when…</p>
+  <button class="opt">the layer's scope closes</button>
+  <button class="opt">the program effect exits</button>
+  <button class="opt">garbage collection eventually happens</button>
+  <button class="opt">the static field access</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. To test against a fake filesystem you provide…</p>
+  <button class="opt">the layer static field</button>
+  <button class="opt">make field with mocks</button>
+  <button class="opt">the service key alone</button>
+  <button class="opt">layerWithoutDependencies plus fake fs</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>6. Primary source</h2>
+<p><a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">Managing Layers — "Defining Services with Context.Service"</a>. The Cache example above is lifted from it; read the injected-test-dependencies and mocking examples there in full.</p>
+
+<div class="callout">Questions? Try asking: "when should I pick layerWithoutDependencies over plain Layer.effect?" or "how do I name these layers in a real app?" Natural next step: a capstone that wires a small multi-service app end-to-end, or a deep dive into <code>Context.Reference</code> and the default services (Clock, Random, ConfigProvider…) you can override in tests.</div>
+
+<footer>Lesson 4 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 6 — Capstone: Wiring a Multi-Service App · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 6 · Capstone</p>
+<h1>Capstone — wiring a multi-service app end-to-end</h1>
+<p class="muted">Goal: take everything from Lessons 1–5 and assemble a small but real app: config → store → receipt, run it, and test it with doubles. Sources: <a href="https://effect.website/docs/v4/requirements-management/layers.md">Layers</a> and <a href="https://effect.website/docs/v4/requirements-management/default-services.md">Default Services</a> docs, plus local source (effect@4.2.1).</p>
+
+<h2>The app we're building</h2>
+<p>A tiny "order desk": it reads a store name from the environment, keeps orders in memory, and prints a receipt. Three services, wired by layers:</p>
+<div class="diagram">StoreConfig (leaf)  ──►  OrderStore  ──►  Receipt
+   reads env           in-memory orders      prints receipt via Console</div>
+<p>Requirements never leak into the service interfaces — all wiring lives in the layers (<a href="0004-defining-services-the-official-way.html">Lesson 4</a>), and nothing needs a manual default for <code>ConfigProvider</code> (<a href="0005-default-services-and-references.html">Lesson 5</a>).</p>
+
+<h2>Step 1 — <code>StoreConfig</code> (leaf, reads env)</h2>
+<p>A <code>Config</code> is itself an <code>Effect</code>, so it can be yielded inside <code>make</code>. <code>ConfigProvider</code> is a default service — no layer needed to supply it:</p>
+<pre><code>import { Config, Context, Effect, Layer } from "effect"
+
+class StoreConfig extends Context.Service&lt;StoreConfig&gt;()("app/StoreConfig", {
+  make: Effect.gen(function* () {
+    const storeName = yield* Config.String("STORE_NAME")
+      .pipe(Config.withDefault("Default Store"))
+    return { storeName } as const
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+// StoreConfig.layer : Layer&lt;StoreConfig, ConfigError, never&gt;</code></pre>
+<p>Note the error channel: layer construction can fail with <code>ConfigError</code> (only when the key is missing <em>and</em> no default was given — here the default swallows it, so in practice it's infallible). That's the <code>Error</code> parameter of <code>Layer</code> from <a href="0001-reading-the-layer-type.html">Lesson 1</a>, surfacing honestly in the type.</p>
+
+<h2>Step 2 — <code>OrderStore</code> (depends on <code>StoreConfig</code>)</h2>
+<pre><code>class OrderStore extends Context.Service&lt;OrderStore&gt;()("app/OrderStore", {
+  make: Effect.gen(function* () {
+    const { storeName } = yield* StoreConfig
+    const orders: Array&lt;{ id: string; item: string }&gt; = []
+    const prefix = storeName.slice(0, 3).toUpperCase()
+    return {
+      add: (item: string) =&gt;
+        Effect.sync(() =&gt; {
+          const order = { id: `${prefix}-${orders.length + 1}`, item }
+          orders.push(order)
+          return order
+        }),
+      list: () =&gt; Effect.sync(() =&gt; [...orders]),
+    } as const
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make).pipe(
+    Layer.provide(StoreConfig.layer),   // bake the dependency in
+  )
+  static readonly layerWithoutDependencies = Layer.effect(this, this.make)
+}
+// OrderStore.layer              : Layer&lt;OrderStore, ConfigError&gt;
+// OrderStore.layerWithoutDependencies : Layer&lt;OrderStore, ConfigError, StoreConfig&gt;</code></pre>
+<p>Consumers of <code>OrderStore</code> never see <code>StoreConfig</code> in their requirements — construction-time wiring, not service-level wiring.</p>
+
+<h2>Step 3 — <code>Receipt</code> (depends on <code>OrderStore</code>)</h2>
+<pre><code>class Receipt extends Context.Service&lt;Receipt&gt;()("app/Receipt", {
+  make: Effect.gen(function* () {
+    const store = yield* OrderStore
+    return {
+      checkout: (item: string) =&gt;
+        Effect.gen(function* () {
+          const order = yield* store.add(item)
+          yield* Console.log(`Receipt ${order.id}: ${order.item}`)
+          return order
+        }),
+    } as const
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make).pipe(
+    Layer.provide(OrderStore.layer),
+  )
+  static readonly layerWithoutDependencies = Layer.effect(this, this.make)
+}
+// Receipt.layer : Layer&lt;Receipt, ConfigError&gt;</code></pre>
+
+<h2>Step 4 — Run it (baked wiring)</h2>
+<pre><code>const program = Effect.gen(function* () {
+  const receipt = yield* Receipt
+  yield* receipt.checkout("Keyboard")
+  yield* receipt.checkout("Mouse")
+})
+
+// requirements of program: Receipt  →  provide Receipt.layer
+Effect.runPromise(program.pipe(Effect.provide(Receipt.layer)))
+// Output:
+// Receipt DEF-1: Keyboard
+// Receipt DEF-2: Mouse</code></pre>
+<p><code>Receipt.layer</code> drags <code>OrderStore.layer</code>, which drags <code>StoreConfig.layer</code> — one <code>provide</code> at the edge, fully-satisfied requirements. And because these are the <em>same layer object references</em> every time, construction is memoized within the build (<a href="0003-layer-memoization.html">Lesson 3</a>).</p>
+
+<h2>Step 5 — Root assembly (composition wiring)</h2>
+<p>Sometimes you want all wiring visible in one place — typically so a test can swap one piece without touching service code. Use the <code>layerWithoutDependencies</code> statics and compose at the root:</p>
+<pre><code>const OrderStoreLive = OrderStore.layerWithoutDependencies.pipe(
+  Layer.provide(StoreConfig.layer),      // Layer&lt;OrderStore, ConfigError&gt;
+)
+const MainLive = Receipt.layerWithoutDependencies.pipe(
+  Layer.provide(OrderStoreLive),         // Layer&lt;Receipt, ConfigError&gt;
+)
+
+Effect.runPromise(program.pipe(Effect.provide(MainLive)))
+// Same output as Step 4</code></pre>
+<p>Each <code>Layer.provide</code> discharges exactly the requirements named by its right-hand side; whatever remains appears in the output type. If you forget one, the requirement stays in the type and the compiler tells you — that's the "requirements leakage, but visible" design from <a href="0002-merging-vs-composing-layers.html">Lesson 2</a>. If you want <code>StoreConfig</code> to remain available to the program itself (not just as an input), swap the last call for <code>Layer.provideMerge(StoreConfig.layer)</code> and the program can <code>yield* StoreConfig</code> too.</p>
+<div class="callout"><strong>Rule of thumb:</strong> bake <code>layer</code> for the production path; use <code>layerWithoutDependencies</code> + root assembly when tests or alternative environments need to swap a piece. Same <code>make</code>, two wirings.</div>
+
+<h2>Step 6 — Test it with doubles</h2>
+<p>Two overrides, both from earlier lessons: <code>ConfigProvider.fromUnknown</code> for config, <code>TestConsole.layer</code> for output:</p>
+<pre><code>import { TestConsole } from "effect/testing"
+
+const test = Effect.gen(function* () {
+  yield* Receipt.pipe(
+    Effect.andThen((r) =&gt; r.checkout("Keyboard")),
+  )
+  const lines = yield* TestConsole.logLines
+  assert.deepStrictEqual(lines, ["Receipt TST-1: Keyboard"])
+})
+
+const runnable = test.pipe(
+  Effect.provide(MainLive),                              // real Receipt + OrderStore
+  Effect.provideService(
+    ConfigProvider.ConfigProvider,
+    ConfigProvider.fromUnknown({ STORE_NAME: "Test Shop" }),  // fake config
+  ),
+  Effect.provide(TestConsole.layer),                     // captured console
+)
+
+await Effect.runPromise(runnable)</code></pre>
+<p>Notes:</p>
+<ul>
+<li><code>STORE_NAME: "Test Shop"</code> → prefix <code>TST</code> — the test never touches the real environment.</li>
+<li><code>TestConsole.layer</code> replaces the default <code>Console</code> reference for this subtree only (Lesson 5); <code>logLines</code> reads what was printed.</li>
+<li>Prefer swapping at the <em>root</em> (<code>MainLive</code>) rather than inside services — services stay environment-agnostic.</li>
+</ul>
+
+<h2>Step 7 — Checklist for your own apps</h2>
+<ol>
+<li>One <code>Context.Service</code> per capability; <code>make</code> holds construction, never the consumer contract.</li>
+<li>Dependencies belong in <code>make</code>'s yields → they show up as layer requirements, not service requirements.</li>
+<li>Static <code>layer</code> = production wiring (deps baked); <code>layerWithoutDependencies</code> = the test seam.</li>
+<li>Compose at the root with <code>Layer.provide</code> / <code>Layer.merge</code> / <code>Layer.provideMerge</code>; read the residual requirements in the type.</li>
+<li>Override defaults per-test with <code>provideService</code> / <code>effect/testing</code> doubles — never mutate globals.</li>
+</ol>
+
+<h2>6. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. After <code>Layer.provide(OrderStoreLive)</code> on Receipt's deps, requirements are…</p>
+  <button class="opt">none — everything fully satisfied</button>
+  <button class="opt">only StoreConfig left unsatisfied</button>
+  <button class="opt">only Receipt left unsatisfied</button>
+  <button class="opt">both StoreConfig and OrderStore</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. A shared <code>StoreConfig.layer</code> reference built twice in one program gets constructed…</p>
+  <button class="opt">twice, layers are never shared</button>
+  <button class="opt">lazily, only on first demand</button>
+  <button class="opt">once, thanks to reference memoization</button>
+  <button class="opt">per fiber, meaning many times</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">3. To point the app at test config in a test you use…</p>
+  <button class="opt">ConfigProvider.fromEnv with process env</button>
+  <button class="opt">ConfigProvider.fromUnknown through provideService</button>
+  <button class="opt">Random.withSeed for deterministic values</button>
+  <button class="opt">Layer.fresh around entire MainLive</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. Root assembly with <code>layerWithoutDependencies</code> beats baked static layers when…</p>
+  <button class="opt">construction errors should crash early</button>
+  <button class="opt">just one trivial service exists</button>
+  <button class="opt">layers must always be wired</button>
+  <button class="opt">swapping one dependency for tests</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>Primary source</h2>
+<p><a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">Managing Layers — Combining Layers</a> and <a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">Defining Services with Context.Service</a>. The three-service Config → Logger → Database example in the docs is this lesson's shape, scaled down.</p>
+
+<div class="callout">Questions? Try asking: "how do I add a real database service to this app?" or "when should I reach for Layer.mergeAll instead of nested provides?" This completes the core series — next steps could be error handling in layers (<code>Layer.catch</code>), <code>Layer.launch</code> for servers, or HTTP API layers.</div>
+
+<footer>Lesson 6 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>

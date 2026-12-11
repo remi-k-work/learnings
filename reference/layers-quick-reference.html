@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Layers Quick Reference · Effect</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Reference · Effect v4 (4.2.1)</p>
+<h1>Layers Quick Reference</h1>
+
+<h2>The type</h2>
+<div class="diagram">Layer&lt;RequirementsOut, Error, RequirementsIn&gt;
+  Out   = service(s) produced
+  Error = construction failure only (NOT the service's error channel)
+  In    = requirements to build it (union of tags)</div>
+
+<h2>Constructors</h2>
+<table>
+<tr><th>Constructor</th><th>Use when</th></tr>
+<tr><td><code>Layer.succeed(Tag, impl)</code></td><td>Implementation already exists, no effects</td></tr>
+<tr><td><code>Layer.sync(Tag, () =&gt; impl)</code></td><td>Lazy synchronous construction</td></tr>
+<tr><td><code>Layer.effect(Tag, eff)</code></td><td>Effectful construction (default for real services); handles Scope automatically in v4</td></tr>
+<tr><td><code>Layer.effectContext(eff)</code></td><td>One acquisition provides several services</td></tr>
+<tr><td><code>Layer.effectDiscard(eff)</code></td><td>Acquisition that provides no service (e.g. forked worker)</td></tr>
+<tr><td><code>Layer.unwrap(effOfLayer)</code></td><td>Config/discovery chooses the layer at runtime</td></tr>
+<tr><td><code>Layer.suspend(() =&gt; layer)</code></td><td>Defer evaluation — only for real import cycles / module-eval hazards</td></tr>
+</table>
+
+<h2>Composition</h2>
+<table>
+<tr><th>Combinator</th><th>Output</th><th>Requirements</th></tr>
+<tr><td><code>Layer.merge(A, B)</code> / <code>mergeAll</code></td><td>A | B</td><td>A's | B's (union) — does NOT wire A into B</td></tr>
+<tr><td><code>Layer.provide(inner, outer)</code></td><td>inner's Out</td><td>outer's In; outer's Out is hidden</td></tr>
+<tr><td><code>Layer.provideMerge(inner, outer)</code></td><td>inner's Out | outer's Out</td><td>outer's In; outer's Out stays visible</td></tr>
+</table>
+<p class="muted">Rule: <code>provide</code> hides, <code>provideMerge</code> keeps. Don't use <code>provideMerge</code> as a make-it-compile tool.</p>
+
+<h2>Defining a service (official v4 pattern)</h2>
+<pre><code>class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
+  make: Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem
+    return { lookup: (k: string) =&gt; fs.readFileString(`cache/${k}`) }
+  }),
+}) {
+  static readonly layer = Layer.effect(this, this.make).pipe(
+    Layer.provide(NodeFileSystem.layer))   // fully wired
+  static readonly layerWithoutDependencies = Layer.effect(this, this.make)
+}</code></pre>
+<ul>
+<li><code>make</code> — any Effect (succeed / sync / gen / acquireRelease); becomes the layer's requirements</li>
+<li><code>layer</code> — production-ready, deps baked in · <code>layerWithoutDependencies</code> — requirements stay in the type for tests</li>
+<li>Test seam A: provide <code>layerWithoutDependencies</code> + a fake dependency (e.g. <code>FileSystem.layerNoop</code>)</li>
+<li>Test seam B: skip layers; <code>Effect.provideService(Tag, Tag.of({...}))</code></li>
+</ul>
+
+<h2>Default services &amp; References</h2>
+<ul>
+<li>Auto-provided (requirements stay <code>never</code>): <code>Clock</code>, <code>ConfigProvider</code>, <code>Console</code>, <code>Random</code>, <code>Tracer</code></li>
+<li>Each is a <code>Context.Reference</code> with a lazy, cached <code>defaultValue</code> — not a layer</li>
+<li>Override scoped to one effect: <code>Effect.provideService(Ref, impl)</code> (never global)</li>
+<li>Test helpers: <code>Random.withSeed("seed")</code> · <code>ConfigProvider.fromUnknown({...})</code> / <code>fromEnv({env, pathDelim})</code> · <code>effect/testing</code>: <code>TestClock.layer</code> + <code>TestClock.adjust(d)</code> / <code>setTime(ts)</code>, <code>TestConsole.layer</code> + <code>TestConsole.logLines</code></li>
+<li>Your own app-wide default: <code>Context.Reference("app/Flags", { defaultValue: () => ({...}) })</code></li>
+</ul>
+
+<h2>Capstone wiring patterns</h2>
+<ul>
+<li>Baked static <code>layer</code>: deps provided inside — one <code>provide</code> at the edge, fully wired app</li>
+<li>Root assembly: <code>X.layerWithoutDependencies.pipe(Layer.provide(Dep.layer))</code> chain, top to bottom</li>
+<li>Residual (unsatisfied) requirements always show in the type — the compiler catches missed provides</li>
+<li>Shared layer reference built once per build (memoized) — reuse references, don't re-create</li>
+<li>Test at the root: <code>provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({...}))</code> + <code>TestConsole.layer</code></li>
+</ul>
+
+<h2>Naming &amp; structure</h2>
+<ul>
+<li><code>*Live</code> production impl · <code>*Test</code> test impl · <code>*Mock</code> mock</li>
+<li>Prefer the official statics: <code>layer</code> / <code>layerWithoutDependencies</code> (supersedes empty-class + <code>defaultLayer</code> style)</li>
+<li>Construct with <code>Service.of({...})</code>, never a bare object</li>
+<li>Service methods: <code>Requirements = never</code>. Dependencies go in the layer.</li>
+<li>Resources: <code>Effect.acquireRelease</code> / <code>Effect.addFinalizer</code> inside <code>Layer.effect</code>; fork background work with <code>Effect.forkScoped</code></li>
+</ul>
+
+<h2>Sharing &amp; memoization</h2>
+<ul>
+<li>Layers share by <em>identity</em> within a <code>MemoMap</code>; sibling <code>Effect.provide</code> calls build separate copies</li>
+<li>Since 4.1.0, <code>provide</code> / <code>provideMerge</code> / <code>mergeAll</code> memoize the whole composition — use <code>Layer.fresh</code> on the whole composition for independent copies</li>
+<li>Forked memo maps (<code>Layer.forkMemoMap</code>) see parent allocations but don't write back</li>
+</ul>
+
+<h2>Sources</h2>
+<ul>
+<li><a href="https://effect.website/docs/v4/requirements-management/layers.md">effect.website — Managing Layers (v4)</a></li>
+<li>Local: <code>.repos/effect</code> → <code>git show effect@4.2.1:packages/effect/src/Layer.ts</code></li>
+</ul>
+<footer>Covers Lessons 1–6 · Effect Services &amp; Layers series</footer>
+</main>
+</body>
+</html>

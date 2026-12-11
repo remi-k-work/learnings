@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 3 — Layer Memoization · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 3</p>
+<h1>Layer memoization: built once, or built twice?</h1>
+<p class="muted">Goal: predict exactly when a layer is constructed once vs. repeatedly — the difference between one DB connection pool and two. Builds on <a href="0002-merging-vs-composing-layers.html">Lesson 2</a>.</p>
+
+<h2>1. The one rule: memoized by reference</h2>
+<p>Layers are memoized by <strong>reference identity</strong>, not structural equality. If the same layer object value flows through the graph, it builds once. If you call a factory twice — <code>const mk = () =&gt; Layer.effect(...)</code> — you get two independent layers, even if the code is identical.</p>
+<div class="callout"><strong>Practical rule:</strong> create layer values once at module scope and reuse them. Don't inline <code>Layer.effect(...)</code> inside functions that run per-request.</div>
+
+<h2>2. Global vs local provide</h2>
+<pre><code>class A extends Context.Service&lt;A, { readonly a: number }&gt;()("A") {}
+
+let initCount = 0
+const ALive = Layer.effect(A, Effect.sync(() => {
+  initCount++
+  return { a: 5 }
+}))
+
+// GLOBAL — provided once at the edge: built ONCE
+Effect.provide(program, Layer.merge(
+  Layer.provide(BLive, ALive),
+  Layer.provide(CLive, ALive),
+))
+// initCount === 1</code></pre>
+<p>But providing the same layer <em>locally</em> inside a program does <strong>not</strong> memoize:</p>
+<pre><code>const program = Effect.gen(function* () {
+  yield* Effect.provide(A, ALive)   // builds ALive
+  yield* Effect.provide(A, ALive)   // builds it AGAIN
+})
+// initCount === 2</code></pre>
+<p>Local <code>Effect.provide</code> builds the layer fresh at each site; share via one outer provide (or a <code>MemoMap</code>, below) instead. <a href="https://effect.website/docs/v4/requirements-management/layer-memoization.md">[docs]</a></p>
+
+<h2>3. Opting out: Layer.fresh</h2>
+<p><code>Layer.fresh(layer)</code> forces a brand-new, non-shared construction — useful when a test needs an isolated instance of something normally shared:</p>
+<pre><code>Layer.merge(
+  Layer.provide(BLive, Layer.fresh(ALive)),
+  Layer.provide(CLive, Layer.fresh(ALive)),
+) // initCount === 2</code></pre>
+
+<h2>4. Manual memoization with MemoMap</h2>
+<p>For full control — e.g. building layers dynamically inside a running app — use an explicit map:</p>
+<pre><code>const memoMap = yield* Layer.makeMemoMap
+const scope = yield* Effect.scope
+const ctx = yield* Layer.buildWithMemoMap(ALive, memoMap, scope)
+// Building ALive again against the same memoMap reuses the result</code></pre>
+<p>Related: <code>Layer.forkMemoMap</code> creates a child map that sees the parent's already-built layers but keeps its own new builds private (since 4.2.0, pass <code>{ fresh: [...] }</code> to force specific layers to rebuild). This is how nested test suites share infrastructure without leaking state.</p>
+
+<h2>5. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. Layers are memoized based on…</p>
+  <button class="opt">Structural equality of the layer</button>
+  <button class="opt">The definition order of layers</button>
+  <button class="opt">Reference identity of the layer</button>
+  <button class="opt">The service identifier it builds</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. Provided locally via <code>Effect.provide</code>, a layer…</p>
+  <button class="opt">Yes, always memoized globally</button>
+  <button class="opt">No, locals are never memoized</button>
+  <button class="opt">Only inside Effect.gen blocks</button>
+  <button class="opt">Only for Layer.succeed layers</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>Layer.fresh(layer)</code> makes the layer…</p>
+  <button class="opt">Marks a layer as permanently shared</button>
+  <button class="opt">Rebuilds layer on every access</button>
+  <button class="opt">Shares the layer across programs</button>
+  <button class="opt">Forces a brand-new instance</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">4. Same layer provided globally in two branches: it builds…</p>
+  <button class="opt">Once, shared across both sites</button>
+  <button class="opt">Twice, once per providing site</button>
+  <button class="opt">Zero times until first access</button>
+  <button class="opt">Once per Effect execution run</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>6. Primary source</h2>
+<p><a href="https://effect.website/docs/v4/requirements-management/layer-memoization.md">Effect docs — Layer Memoization</a>. Short page; every example there is runnable.</p>
+
+<div class="callout">Questions? Try asking: "when would forkMemoMap bite me in tests?" or "does this mean my DB pool is safe to share?" Next up could be defining services the official way with <code>Context.Service</code> + <code>make</code>, static <code>layer</code> / <code>layerWithoutDependencies</code>.</div>
+
+<footer>Lesson 3 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+</body>
+</html>
