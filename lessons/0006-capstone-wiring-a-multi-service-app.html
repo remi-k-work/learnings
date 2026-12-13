@@ -41,15 +41,15 @@ class StoreConfig extends Context.Service&lt;StoreConfig&gt;()("app/StoreConfig"
     const { storeName } = yield* StoreConfig
     const orders: Array&lt;{ id: string; item: string }&gt; = []
     const prefix = storeName.slice(0, 3).toUpperCase()
-    return {
-      add: (item: string) =&gt;
-        Effect.sync(() =&gt; {
-          const order = { id: `${prefix}-${orders.length + 1}`, item }
-          orders.push(order)
-          return order
-        }),
-      list: () =&gt; Effect.sync(() =&gt; [...orders]),
-    } as const
+    const add = Effect.fn("OrderStore.add")(function* (item: string) {
+      const order = { id: `${prefix}-${orders.length + 1}`, item }
+      orders.push(order)
+      return order
+    })
+    const list = Effect.fn("OrderStore.list")(function* () {
+      return [...orders]
+    })
+    return { add, list } as const
   }),
 }) {
   static readonly layer = Layer.effect(this, this.make).pipe(
@@ -65,14 +65,12 @@ class StoreConfig extends Context.Service&lt;StoreConfig&gt;()("app/StoreConfig"
 <pre><code class="language-typescript">class Receipt extends Context.Service&lt;Receipt&gt;()("app/Receipt", {
   make: Effect.gen(function* () {
     const store = yield* OrderStore
-    return {
-      checkout: (item: string) =&gt;
-        Effect.gen(function* () {
-          const order = yield* store.add(item)
-          yield* Console.log(`Receipt ${order.id}: ${order.item}`)
-          return order
-        }),
-    } as const
+    const checkout = Effect.fn("Receipt.checkout")(function* (item: string) {
+      const order = yield* store.add(item)
+      yield* Console.log(`Receipt ${order.id}: ${order.item}`)
+      return order
+    })
+    return { checkout } as const
   }),
 }) {
   static readonly layer = Layer.effect(this, this.make).pipe(
@@ -81,6 +79,9 @@ class StoreConfig extends Context.Service&lt;StoreConfig&gt;()("app/StoreConfig"
   static readonly layerWithoutDependencies = Layer.effect(this, this.make)
 }
 // Receipt.layer : Layer&lt;Receipt, ConfigError&gt;</code></pre>
+
+<h3>Style note: methods are <code>Effect.fn</code>, not bare arrows</h3>
+<p>Service methods are reusable effectful functions, and the Effect style guide treats them specially: name them with <code>Effect.fn("Service.method")(function* …)</code> instead of returning an inline effect from an arrow. You get a named span for free (visible to the <code>Tracer</code> service when tracing is on — Lesson 5), and you never end up with an arrow that merely wraps an <code>Effect.gen</code>, which the guide calls out as an anti-pattern. Use <code>Effect.fnUntraced</code> when the span isn't useful (hot paths, library internals). Attach extra behavior as trailing combinator arguments — never <code>.pipe()</code> an <code>Effect.fn</code> result. Plain <code>Effect.gen</code> stays right for <code>make</code> itself and for one-off programs; it's only the <em>reusable method</em> that wants a name.</p>
 
 <h2>Step 4 — Run it (baked wiring)</h2>
 <pre><code class="language-typescript">const program = Effect.gen(function* () {
@@ -142,6 +143,7 @@ await Effect.runPromise(runnable)</code></pre>
 <h2>Step 7 — Checklist for your own apps</h2>
 <ol>
 <li>One <code>Context.Service</code> per capability; <code>make</code> holds construction, never the consumer contract.</li>
+<li>Service methods are <code>Effect.fn("Service.method")(function* (…) {…})</code> — named spans; <code>Effect.fnUntraced</code> when a span isn't wanted.</li>
 <li>Dependencies belong in <code>make</code>'s yields → they show up as layer requirements, not service requirements.</li>
 <li>Static <code>layer</code> = production wiring (deps baked); <code>layerWithoutDependencies</code> = the test seam.</li>
 <li>Compose at the root with <code>Layer.provide</code> / <code>Layer.merge</code> / <code>Layer.provideMerge</code>; read the residual requirements in the type.</li>
@@ -189,7 +191,7 @@ await Effect.runPromise(runnable)</code></pre>
 <h2>Primary source</h2>
 <p><a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">Managing Layers — Combining Layers</a> and <a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">Defining Services with Context.Service</a>. The three-service Config → Logger → Database example in the docs is this lesson's shape, scaled down.</p>
 
-<div class="callout">Questions? Try asking: "how do I add a real database service to this app?" or "when should I reach for Layer.mergeAll instead of nested provides?" This completes the core series — next steps could be error handling in layers (<code>Layer.catch</code>), <code>Layer.launch</code> for servers, or HTTP API layers.</div>
+<div class="callout">Questions? Try asking: "how do I add a real database service to this app?" or "when should I reach for Layer.mergeAll instead of nested provides?" This completes the core series — if the wiring still feels fast, do <a href="0007-reading-layer-graphs-slowly.html">Lesson 7</a> (slow re-teach) and <a href="0008-practice-wiring-layer-graphs.html">Lesson 8</a> (hands-on reps) before moving on. Next topics could be error handling in layers (<code>Layer.catch</code>), <code>Layer.launch</code> for servers, or HTTP API layers.</div>
 
 <footer>Lesson 6 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
 </main>

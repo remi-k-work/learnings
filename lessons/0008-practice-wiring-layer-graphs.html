@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 8 — Practice: wiring layer graphs · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 8</p>
+<h1>Practice: wiring layer graphs</h1>
+<p class="muted">Goal: get reps. Each exercise shows a wiring and asks for the resulting type or the right combinator. Answer first, then read why.</p>
+
+<p>Prerequisites: <a href="0001-reading-the-layer-type.html">Lesson 1</a> (reading types) and <a href="0007-reading-layer-graphs-slowly.html">Lesson 7</a> (the walkthrough). Same cast as Lesson 7:</p>
+<pre><code class="language-typescript">const ConfigLive: Layer.Layer&lt;Config, never, never&gt;
+const LoggerLive: Layer.Layer&lt;Logger, never, Config&gt;
+const DatabaseLive: Layer.Layer&lt;Database, never, Logger&gt;</code></pre>
+<p>Remember: <em>gives X, needs Y</em>. Providing subtracts needs; merging only stacks boxes.</p>
+
+<h2>Warm-up (worked, no clicking)</h2>
+<pre><code class="language-typescript">const DbWithLogger = Layer.provide(DatabaseLive, LoggerLive)
+// served: DatabaseLive needs Logger
+// supplier: LoggerLive gives Logger (and needs Config)
+// result: Layer&lt;Database, never, Config&gt;
+//         Logger subtracted; Logger's Config need uncovered
+
+const AppLive = Layer.provide(DbWithLogger, ConfigLive)
+// Layer&lt;Database, never, never&gt;</code></pre>
+<p>Notice the middle step: providing <code>LoggerLive</code> did not magically make everything requirement-free — it traded the <code>Logger</code> need for the <code>Config</code> need. The final provide closes it.</p>
+
+<h2>Exercise 1</h2>
+<div class="quiz" data-answer="1">
+  <p class="q">After <code>Layer.merge(LoggerLive, ConfigLive)</code>, requirements are…</p>
+  <button class="opt">Logger only</button>
+  <button class="opt">Config only</button>
+  <button class="opt">Neither service</button>
+  <button class="opt">Both services</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> merge unions the needs — <code>Config</code> from <code>LoggerLive</code>, plus <code>never</code> from <code>ConfigLive</code>. Having <code>ConfigLive</code> in the pile does not satisfy <code>LoggerLive</code>; nothing is wired.</div>
+</div>
+
+<h2>Exercise 2</h2>
+<div class="quiz" data-answer="2">
+  <p class="q"><code>LoggerLive.pipe(Layer.provide(ConfigLive))</code> outputs…</p>
+  <button class="opt">Logger and Config</button>
+  <button class="opt">Config, not Logger</button>
+  <button class="opt">Logger, not Config</button>
+  <button class="opt">Neither of them</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> <code>provide</code> hides the supplier's output and subtracts the served layer's need. The result gives <code>Logger</code> only, with <code>Config</code> built inside.</div>
+</div>
+
+<h2>Exercise 3</h2>
+<div class="quiz" data-answer="0">
+  <p class="q"><code>Layer.provideMerge(LoggerLive, ConfigLive)</code> outputs…</p>
+  <button class="opt">Logger and Config</button>
+  <button class="opt">Logger, not Config</button>
+  <button class="opt">Config, not Logger</button>
+  <button class="opt">Neither of them</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> <code>provideMerge</code> wires and subtracts exactly like <code>provide</code>, but keeps the supplier's output visible. Both services remain available downstream.</div>
+</div>
+
+<h2>Exercise 4</h2>
+<div class="quiz" data-answer="3">
+  <p class="q">After <code>DatabaseLive.pipe(Layer.provide(LoggerLive))</code>, what is still required?</p>
+  <button class="opt">Nothing, everything is built</button>
+  <button class="opt">Logger, from the outside</button>
+  <button class="opt">Both Config and Logger</button>
+  <button class="opt">Config, from the outside</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> feeding a <code>Logger</code> into <code>DatabaseLive</code> satisfies its <code>Logger</code> need, but <code>LoggerLive</code> itself still needs <code>Config</code> — and the supplier's needs stay in the result.</div>
+</div>
+
+<h2>Exercise 5</h2>
+<div class="quiz" data-answer="0">
+  <p class="q">Why does <code>Layer.merge(LoggerLive, ConfigLive)</code> still require <code>Config</code>?</p>
+  <button class="opt">Merge never wires layers</button>
+  <button class="opt">Merge hides supplier outputs</button>
+  <button class="opt">Merge builds layers lazily</button>
+  <button class="opt">Merge duplicates every service</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> <code>merge</code> is composition without connection. It builds both layers and unions outputs and requirements; it never feeds one layer's output into the other's input.</div>
+</div>
+
+<h2>Exercise 6</h2>
+<div class="quiz" data-answer="2">
+  <p class="q">When is <code>provideMerge</code> the better choice?</p>
+  <button class="opt">The supplier must stay hidden</button>
+  <button class="opt">Layers should build in parallel</button>
+  <button class="opt">Downstream still needs the supplier</button>
+  <button class="opt">Construction errors must be removed</button>
+  <div class="feedback"></div>
+  <div class="why muted" hidden><strong>Why:</strong> use <code>provideMerge</code> when wiring one layer into another but downstream layers also need the supplier's service — for example a shared <code>Config</code> in a test stack. If nothing downstream needs it, prefer <code>provide</code>.</div>
+</div>
+
+<h2>Now do it for real</h2>
+<p>Take the service graph from <a href="0006-capstone-wiring-a-multi-service-app.html">Lesson 6</a> (<code>StoreConfig</code> → <code>OrderStore</code> → <code>Receipt</code>) and, on paper, write the layer type after each <code>provide</code>. Then check yourself by hovering the types in the file (or asking me to review your trace).</p>
+<div class="callout"><strong>Rule of thumb to take away:</strong> after every combinator, write the result type on a new line. If you can do that mechanically, you understand the graph — and the compiler will agree with you.</div>
+
+<h2>Primary source</h2>
+<p><a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">Effect docs — Combining Layers</a> and the <a href="../reference/layers-quick-reference.html">Layers Quick Reference</a>.</p>
+
+<div class="callout">Still shaky on any exercise? Tell me which number and what you picked — I'll trace it with your exact case. That's usually faster than re-reading.</div>
+
+<footer>Lesson 8 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  const why = q.querySelector('.why');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+    if (why) why.hidden = false;
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

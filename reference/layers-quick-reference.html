@@ -43,7 +43,10 @@
 <pre><code class="language-typescript">class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
   make: Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
-    return { lookup: (k: string) =&gt; fs.readFileString(`cache/${k}`) }
+    const lookup = Effect.fn("Cache.lookup")(function* (k: string) {
+      return yield* fs.readFileString(`cache/${k}`)
+    })
+    return { lookup }
   }),
 }) {
   static readonly layer = Layer.effect(this, this.make).pipe(
@@ -81,6 +84,7 @@
 <li>Prefer the official statics: <code>layer</code> / <code>layerWithoutDependencies</code> (supersedes empty-class + <code>defaultLayer</code> style)</li>
 <li>Construct with <code>Service.of({...})</code>, never a bare object</li>
 <li>Service methods: <code>Requirements = never</code>. Dependencies go in the layer.</li>
+<li>Methods: <code>Effect.fn("Service.method")(function* (…) {…})</code> — named spans; trailing args are combinators, never <code>.pipe()</code>. Use <code>Effect.fnUntraced</code> when a span isn't wanted. Never wrap a bare <code>Effect.gen</code> in an arrow.</li>
 <li>Resources: <code>Effect.acquireRelease</code> / <code>Effect.addFinalizer</code> inside <code>Layer.effect</code>; fork background work with <code>Effect.forkScoped</code></li>
 </ul>
 
@@ -95,8 +99,9 @@
 <ul>
 <li><a href="https://effect.website/docs/v4/requirements-management/layers.md">effect.website — Managing Layers (v4)</a></li>
 <li>Local: <code>.repos/effect</code> → <code>git show effect@4.2.1:packages/effect/src/Layer.ts</code></li>
+<li>Style guide: <code>node_modules/effect/AGENTS.md</code> → Effect writing guide (<code>Effect.fn</code>, services, error handling)</li>
 </ul>
-<footer>Covers Lessons 1–6 · Effect Services &amp; Layers series</footer>
+<footer>Covers Lessons 1–8 · Effect Services &amp; Layers series · Practice: <a href="../lessons/0008-practice-wiring-layer-graphs.html">Lesson 8</a></footer>
 </main>
 <script src="../assets/highlight.min.js"></script>
 <script>hljs.highlightAll();</script>

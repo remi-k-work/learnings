@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 7 — Reading layer graphs, slowly · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 7</p>
+<h1>Reading layer graphs, slowly</h1>
+<p class="muted">Goal: build intuition for <code>merge</code>, <code>provide</code>, and <code>provideMerge</code> by tracing one small chain of services — no jumps, one type at a time.</p>
+
+<p>This lesson re-teaches the idea from <a href="0002-merging-vs-composing-layers.html">Lesson 2</a> more slowly. If Lesson 2 felt like a blur, read this one, then do the exercises in <a href="0008-practice-wiring-layer-graphs.html">Lesson 8</a>. Lesson 2 stays the short reference; this is the walkthrough.</p>
+
+<h2>1. The cast: three layers, three types</h2>
+<p>Forget constructors for a moment. All that matters is what each layer promises, and the type tells you everything:</p>
+<pre><code class="language-typescript">const ConfigLive: Layer.Layer&lt;Config, never, never&gt;
+const LoggerLive: Layer.Layer&lt;Logger, never, Config&gt;
+const DatabaseLive: Layer.Layer&lt;Database, never, Logger&gt;</code></pre>
+<ul>
+<li><code>ConfigLive</code> gives <code>Config</code>, needs nothing.</li>
+<li><code>LoggerLive</code> gives <code>Logger</code>, but only after it is given <code>Config</code>.</li>
+<li><code>DatabaseLive</code> gives <code>Database</code>, but only after it is given <code>Logger</code>.</li>
+</ul>
+<p>Read each type as: <em>"gives X, needs Y."</em> The middle <code>never</code> means construction can't fail, so we can ignore errors in this lesson and focus on the wiring.</p>
+
+<h2>2. The only two moves that exist</h2>
+<p>Every combinator you'll meet is a variation of these two ideas:</p>
+<div class="diagram">SIDE BY SIDE                           PLUG IN
+(merge)                                (provide)
+
+┌──────────┐  ┌──────────┐            ┌──────────┐
+│  Logger  │  │  Config  │            │ Database │
+│ needs: C │  │ needs: — │            │ needs: L │
+└──────────┘  └──────────┘            └────┬─────┘
+                                           │ feed it a Logger
+two boxes, no wire                         ▼
+                                      ┌──────────┐
+                                      │  Logger  │
+                                      │ needs: C │
+                                      └──────────┘</div>
+<p><strong>Side by side</strong> puts both outputs on the table. It does not connect them. <strong>Plug in</strong> takes one layer's output and feeds it into the other layer's needs.</p>
+
+<h2>3. Side by side: <code>merge</code></h2>
+<pre><code class="language-typescript">const Both = Layer.merge(LoggerLive, ConfigLive)
+
+// LoggerLive: Layer&lt;Logger, never, Config&gt;
+// ConfigLive: Layer&lt;Config, never, never&gt;
+//
+// Both: Layer&lt;Logger | Config, never, Config&gt;
+//                        ▲              ▲
+//                 both outputs      Config is STILL required</code></pre>
+<p>This is the part that surprises people: even though <code>ConfigLive</code> is right there in the merge, the result still asks for <code>Config</code>. <code>merge</code> <strong>does not wire anything</strong>. It just says "build these two side by side and give me both outputs." <code>LoggerLive</code>'s need for <code>Config</code> is still open.</p>
+<div class="callout"><strong>Mnemonic:</strong> <code>merge</code> is a pile, not a wire.</div>
+
+<h2>4. Plugging in: <code>provide</code></h2>
+<p><code>Layer.provide</code> has two arguments: the layer being served, and the layer doing the serving. Read it as <em>"provide <strong>X</strong> with <strong>Y</strong>."</em></p>
+<pre><code class="language-typescript">const LoggerWithConfig = Layer.provide(LoggerLive, ConfigLive)
+
+// provide( X, Y )  =  provide X with Y
+//
+// X = LoggerLive: Layer&lt;Logger, never, Config&gt;   needs Config
+// Y = ConfigLive: Layer&lt;Config, never, never&gt;    gives Config
+//
+// Result: Layer&lt;Logger, never, never&gt;</code></pre>
+<p>Two things happened at once:</p>
+<ul>
+<li><strong>The need disappeared.</strong> <code>LoggerLive</code>'s <code>Config</code> requirement is satisfied inside, so it is subtracted from the result.</li>
+<li><strong>The supplier got hidden.</strong> The result's output is just <code>Logger</code>. <code>Config</code> still exists inside, but downstream code can no longer ask for it.</li>
+</ul>
+
+<h2>5. The one formula worth remembering</h2>
+<p>For <code>Layer.provide(inner, outer)</code> — where <code>inner</code> is served and <code>outer</code> serves:</p>
+<div class="diagram">In(provide) = In(outer)  ∪  ( In(inner) \ Out(outer) )
+              ▲                 ▲
+     supplier's own          served layer's needs,
+     needs still show        minus whatever supplier gives
+
+Out(provide) = Out(inner)      ← supplier's output is hidden</div>
+<p>In plain words: <em>the supplier's own needs stay; the served layer's needs shrink by exactly what the supplier provides.</em> That's the whole trick. Everything else is repeated application.</p>
+<p>In pipe form the same call is:</p>
+<pre><code class="language-typescript">const LoggerWithConfig = LoggerLive.pipe(Layer.provide(ConfigLive))</code></pre>
+<p>Note that the served layer is on the left in pipe form, and the supplier is the argument to <code>provide</code>. When in doubt, ask: <em>who is being fed?</em></p>
+
+<h2>6. Plug in, but keep the plug: <code>provideMerge</code></h2>
+<pre><code class="language-typescript">Layer.provide(LoggerLive, ConfigLive)
+// Layer&lt;Logger, never, never&gt;          Config hidden
+
+Layer.provideMerge(LoggerLive, ConfigLive)
+// Layer&lt;Logger | Config, never, never&gt; Config still available</code></pre>
+<p><code>provideMerge</code> does the same wiring and subtraction as <code>provide</code>, but leaves the supplier's output visible. Reach for it when <em>downstream</em> layers also need that service — for example, a test stack where several services all want <code>Config</code>. Otherwise prefer <code>provide</code>: hiding the supplier keeps the graph honest about what each layer is allowed to use.</p>
+
+<h2>7. Build the chain, one step at a time</h2>
+<pre><code class="language-typescript">// Step 1: feed Config into Logger
+const LoggerWithConfig = Layer.provide(LoggerLive, ConfigLive)
+// Layer&lt;Logger, never, never&gt;
+
+// Step 2: feed that Logger into Database
+const AppLive = Layer.provide(DatabaseLive, LoggerWithConfig)
+// DatabaseLive needs Logger → satisfied
+// LoggerWithConfig needs nothing → nothing new to satisfy
+// Layer&lt;Database, never, never&gt;</code></pre>
+<p>Same thing in pipe form, which is what you'll usually see in real code:</p>
+<pre><code class="language-typescript">const AppLive = DatabaseLive.pipe(
+  Layer.provide(LoggerLive),   // Layer&lt;Database, never, Config&gt;
+  Layer.provide(ConfigLive),   // Layer&lt;Database, never, never&gt;
+)
+
+// Why Config reappears in the middle: DatabaseLive needs Logger,
+// and LoggerLive still needs Config of its own. Providing LoggerLive
+// satisfies the Logger need but uncovers Logger's Config need.
+// The second provide closes it.</code></pre>
+<div class="callout"><strong>Trace tip:</strong> after each <code>provide</code>, write the new type on a fresh line. Requirements only ever disappear when something explicitly provides them — and the supplier's own requirements can appear in their place.</div>
+
+<h2>8. When to reach for <code>merge</code></h2>
+<p>Use <code>merge</code> when you want <strong>both outputs side by side</strong> and neither layer feeds the other:</p>
+<pre><code class="language-typescript">const Notifications = Layer.merge(EmailLive, SmsLive)
+// Layer&lt;Email | Sms, never, In(Email) | In(Sms)&gt;</code></pre>
+<p>If one layer supplies what the other needs, that's <code>provide</code> — or <code>provideMerge</code> if you want the supplier's output kept as well. If you find yourself merging two layers and then immediately providing one of them to the merged result, that's a strong hint you wanted <code>provide</code> directly.</p>
+
+<h2>9. Decision table</h2>
+<table>
+<tr><th>You want…</th><th>Use</th></tr>
+<tr><td>Both outputs, no wiring between them</td><td><code>merge</code></td></tr>
+<tr><td>Feed one layer into another, hide the supplier</td><td><code>provide</code></td></tr>
+<tr><td>Feed one layer into another, keep the supplier visible</td><td><code>provideMerge</code></td></tr>
+<tr><td>To know the result's needs</td><td>Supplier's needs + remaining served needs</td></tr>
+</table>
+
+<h2>10. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Layer.merge(LoggerLive, ConfigLive)</code> still requires…</p>
+  <button class="opt">Logger only</button>
+  <button class="opt">Neither service</button>
+  <button class="opt">Config only</button>
+  <button class="opt">Both services</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. <code>Layer.provide(LoggerLive, ConfigLive)</code> outputs…</p>
+  <button class="opt">Logger and Config</button>
+  <button class="opt">Logger, not Config</button>
+  <button class="opt">Config, not Logger</button>
+  <button class="opt">Neither of them</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>Layer.provideMerge(LoggerLive, ConfigLive)</code> outputs…</p>
+  <button class="opt">Logger and Config</button>
+  <button class="opt">Logger, not Config</button>
+  <button class="opt">Config, not Logger</button>
+  <button class="opt">Neither of them</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. In <code>Layer.provide(inner, outer)</code>, the outer layer's own requirements are…</p>
+  <button class="opt">Removed by the inner layer</button>
+  <button class="opt">Hidden inside the inner layer</button>
+  <button class="opt">Ignored by the type system</button>
+  <button class="opt">Also required by the result</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>11. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">Effect docs — Combining Layers</a> again now that the intuition is in place. It should read much faster the second time.</p>
+
+<div class="callout">Want reps? <a href="0008-practice-wiring-layer-graphs.html">Lesson 8</a> is a set of small wiring exercises with instant feedback. If a question here felt shaky, that's the one to do next.</div>
+
+<footer>Lesson 7 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

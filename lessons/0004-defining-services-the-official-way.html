@@ -26,6 +26,7 @@
   )
   static readonly layerWithoutDependencies = Layer.effect(this, this.make)
 }</code></pre>
+<div class="callout"><strong>Production style:</strong> define methods as <code>const lookup = Effect.fn("Cache.lookup")(function* (key: string) { … })</code> — named spans, no gen-wrapping arrows. Kept terse here to match the docs example; <a href="0006-capstone-wiring-a-multi-service-app.html">Lesson 6</a> uses the full form.</div>
 <p>Four pieces, each with one job:</p>
 <ul>
 <li><code>Context.Service&lt;Cache&gt;()("app/Cache", { make })</code> — the key <em>and</em> the constructor, declared in one place. The identifier (<code>"app/Cache"</code>) is the runtime identity; keep it unique (a path-like name works well).</li>
