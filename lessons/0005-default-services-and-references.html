@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lesson 5 — Default Services &amp; Context.Reference · Effect Services &amp; Layers</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -23,7 +24,7 @@
 <tr><td><code>Tracer</code></td><td>Spans and tracing for observability</td></tr>
 </table>
 <p>That's why this compiles with <code>never</code> requirements:</p>
-<pre><code>const program = Effect.gen(function* () {
+<pre><code class="language-typescript">const program = Effect.gen(function* () {
   const now = yield* Clock.currentTimeMillis
   yield* Console.log(`started at ${now}`)
 })
@@ -32,7 +33,7 @@
 
 <h2>2. The trick: <code>Context.Reference</code></h2>
 <p>Default services aren't magic and they aren't layers. Each is a <strong><code>Context.Reference</code></strong> — a service key factory with a lazily-computed, cached <code>defaultValue</code>. When the runtime looks the key up and finds nothing in the context, it falls back to the reference's default:</p>
-<pre><code>const Clock = Context.Reference&lt;Clock&gt;("effect/Clock", {
+<pre><code class="language-typescript">const Clock = Context.Reference&lt;Clock&gt;("effect/Clock", {
   defaultValue: () => liveClock,  // lazily created, then cached
 })</code></pre>
 <p>Consequences you can rely on:</p>
@@ -42,13 +43,13 @@
 <li>The default is computed once and cached on the reference itself.</li>
 </ul>
 <p>You can define your own app-wide defaults the same way:</p>
-<pre><code>const FeatureFlags = Context.Reference&lt;FeatureFlags&gt;("app/FeatureFlags", {
+<pre><code class="language-typescript">const FeatureFlags = Context.Reference&lt;FeatureFlags&gt;("app/FeatureFlags", {
   defaultValue: () =&gt; ({ newCheckout: false }),
 })</code></pre>
 
 <h2>3. Overriding in tests</h2>
 <p><code>Effect.provideService</code> swaps a default service for just that effect:</p>
-<pre><code>const program = Effect.gen(function* () {
+<pre><code class="language-typescript">const program = Effect.gen(function* () {
   console.log(yield* Random.next)
 })
 
@@ -65,7 +66,7 @@ Effect.runSync(program.pipe(Random.withSeed("myseed")))</code></pre>
 <tr><td><code>Console</code></td><td><code>TestConsole.layer</code> from <code>effect/testing</code>; inspect via <code>TestConsole.logLines</code> (also <code>errorLines</code>, <code>warnLines</code>, …)</td></tr>
 <tr><td><code>Tracer</code></td><td>Provide your own <code>Tracer</code> implementation via <code>provideService</code> (no dedicated test helper shipped)</td></tr>
 </table>
-<pre><code>import { TestClock, TestConsole } from "effect/testing"
+<pre><code class="language-typescript">import { TestClock, TestConsole } from "effect/testing"
 
 const test = Effect.gen(function* () {
   yield* Effect.sleep("1 hour")     // doesn't actually wait
@@ -141,5 +142,7 @@ document.querySelectorAll('.quiz').forEach(q => {
   }));
 });
 </script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>

@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lesson 2 — Merge vs Provide vs ProvideMerge · Effect Services &amp; Layers</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -20,7 +21,7 @@ Layer.provideMerge(i, o)  →  Out: inner | outer  In: outer's In   (outer's Out
 <p><code>merge</code> is <strong>parallel</strong>: both layers coexist, and neither feeds the other. <code>provide</code> is <strong>sequential</strong>: outer builds first, its output is consumed by inner and then hidden. <code>provideMerge</code> is sequential like <code>provide</code>, but the outer output stays in the result. <a href="https://effect.website/docs/v4/requirements-management/layers.md#combining-layers">[docs]</a></p>
 
 <h2>2. The classic mistake</h2>
-<pre><code>// ❌ merge does NOT wire LoggerLive's Config requirement
+<pre><code class="language-typescript">// ❌ merge does NOT wire LoggerLive's Config requirement
 const AppConfigLive = Layer.merge(ConfigLive, LoggerLive)
 //    Layer&lt;Config | Logger, never, Config&gt;   ← Config still required!
 
@@ -32,7 +33,7 @@ const AppConfigLive = Layer.merge(ConfigLive, LoggerLive).pipe(
 <div class="callout"><strong>Cleaner alternative:</strong> skip the merge entirely and wire the dependent directly — <code>Layer.provide(LoggerLive, ConfigLive)</code>. Reach for <code>merge</code> only when you want both outputs exposed side-by-side.</div>
 
 <h2>3. provide vs provideMerge</h2>
-<pre><code>const db = DatabaseLive.pipe(Layer.provide(ConfigLive))
+<pre><code class="language-typescript">const db = DatabaseLive.pipe(Layer.provide(ConfigLive))
 // Layer&lt;Database&gt;              — Config is gone, hidden
 
 const dbWithConfig = DatabaseLive.pipe(Layer.provideMerge(ConfigLive))
@@ -40,7 +41,7 @@ const dbWithConfig = DatabaseLive.pipe(Layer.provideMerge(ConfigLive))
 <p>Use <code>provideMerge</code> only when <em>downstream</em> layers intentionally need the dependency's output too — e.g. test stacks where several services all want <code>Config</code>. Otherwise prefer <code>provide</code>; keeping everything visible leaks authority and makes the graph harder to reason about. <a href="../reference/layers-quick-reference.html">Quick reference</a></p>
 
 <h2>4. A full app graph</h2>
-<pre><code>const InfraLive = Layer.mergeAll(ConfigLive, DatabaseLive, CacheLive).pipe(
+<pre><code class="language-typescript">const InfraLive = Layer.mergeAll(ConfigLive, DatabaseLive, CacheLive).pipe(
   Layer.provide(ConfigLive),          // satisfies Database + Cache's Config need
 )
 
@@ -118,5 +119,7 @@ document.querySelectorAll('.quiz').forEach(q => {
   }));
 });
 </script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>

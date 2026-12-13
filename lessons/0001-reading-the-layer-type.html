@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lesson 1 — Reading the Layer Type · Effect Services &amp; Layers</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -22,7 +23,7 @@ Layer&lt;RequirementsOut, Error, RequirementsIn&gt;</div>
 
 <h2>2. The leak that layers exist to prevent</h2>
 <p>If a service method declares its own requirements, every caller — including tests — must satisfy them:</p>
-<pre><code>class Database extends Context.Service&lt;Database, {
+<pre><code class="language-typescript">class Database extends Context.Service&lt;Database, {
   readonly query: (sql: string) =>
     Effect&lt;unknown, never, Config | Logger&gt;  // ❌ leaked!
 }&gt;()("Database") {}</code></pre>
@@ -30,7 +31,7 @@ Layer&lt;RequirementsOut, Error, RequirementsIn&gt;</div>
 <div class="callout"><strong>Rule of thumb:</strong> service methods should have <code>Requirements = never</code>. Dependencies belong in the layer, not the interface.</div>
 
 <h2>3. Reading a real signature</h2>
-<pre><code>// Layer&lt;Database, never, Config | Logger&gt;
+<pre><code class="language-typescript">// Layer&lt;Database, never, Config | Logger&gt;
 const DatabaseLive = Layer.effect(
   Database,
   Effect.gen(function* () {
@@ -112,5 +113,7 @@ document.querySelectorAll('.quiz').forEach(q => {
   }));
 });
 </script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>

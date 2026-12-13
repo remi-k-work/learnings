@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lesson 3 — Layer Memoization · Effect Services &amp; Layers</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -17,7 +18,7 @@
 <div class="callout"><strong>Practical rule:</strong> create layer values once at module scope and reuse them. Don't inline <code>Layer.effect(...)</code> inside functions that run per-request.</div>
 
 <h2>2. Global vs local provide</h2>
-<pre><code>class A extends Context.Service&lt;A, { readonly a: number }&gt;()("A") {}
+<pre><code class="language-typescript">class A extends Context.Service&lt;A, { readonly a: number }&gt;()("A") {}
 
 let initCount = 0
 const ALive = Layer.effect(A, Effect.sync(() => {
@@ -32,7 +33,7 @@ Effect.provide(program, Layer.merge(
 ))
 // initCount === 1</code></pre>
 <p>But providing the same layer <em>locally</em> inside a program does <strong>not</strong> memoize:</p>
-<pre><code>const program = Effect.gen(function* () {
+<pre><code class="language-typescript">const program = Effect.gen(function* () {
   yield* Effect.provide(A, ALive)   // builds ALive
   yield* Effect.provide(A, ALive)   // builds it AGAIN
 })
@@ -41,14 +42,14 @@ Effect.provide(program, Layer.merge(
 
 <h2>3. Opting out: Layer.fresh</h2>
 <p><code>Layer.fresh(layer)</code> forces a brand-new, non-shared construction — useful when a test needs an isolated instance of something normally shared:</p>
-<pre><code>Layer.merge(
+<pre><code class="language-typescript">Layer.merge(
   Layer.provide(BLive, Layer.fresh(ALive)),
   Layer.provide(CLive, Layer.fresh(ALive)),
 ) // initCount === 2</code></pre>
 
 <h2>4. Manual memoization with MemoMap</h2>
 <p>For full control — e.g. building layers dynamically inside a running app — use an explicit map:</p>
-<pre><code>const memoMap = yield* Layer.makeMemoMap
+<pre><code class="language-typescript">const memoMap = yield* Layer.makeMemoMap
 const scope = yield* Effect.scope
 const ctx = yield* Layer.buildWithMemoMap(ALive, memoMap, scope)
 // Building ALive again against the same memoMap reuses the result</code></pre>
@@ -119,5 +120,7 @@ document.querySelectorAll('.quiz').forEach(q => {
   }));
 });
 </script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>

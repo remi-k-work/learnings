@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Lesson 4 — Defining Services the Official v4 Way · Effect Services &amp; Layers</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -13,7 +14,7 @@
 <p class="muted">Goal: write a service the way the v4 docs teach it — <code>Context.Service</code> with a <code>make</code> effect, plus static <code>layer</code> / <code>layerWithoutDependencies</code> fields. Builds on <a href="0003-layer-memoization.html">Lesson 3</a>.</p>
 
 <h2>1. The whole pattern in one class</h2>
-<pre><code>class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
+<pre><code class="language-typescript">class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
   make: Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     const lookup = (key: string) =&gt; fs.readFileString(`cache/${key}`)
@@ -49,7 +50,7 @@ Cache.layerWithoutDependencies Layer&lt;Cache, never, FileSystem&gt;</div>
 <tr><td><code>Effect.acquireRelease</code> / <code>Effect.addFinalizer</code> inside <code>Effect.gen</code></td><td>Scoped resource (connections, servers) — the layer manages the lifecycle; no separate <code>Scope</code> requirement leaks out</td></tr>
 </table>
 <p>Scoped example — the layer acquires and releases, consumers never see a <code>Scope</code> requirement:</p>
-<pre><code>class Pool extends Context.Service&lt;Pool&gt;()("app/Pool", {
+<pre><code class="language-typescript">class Pool extends Context.Service&lt;Pool&gt;()("app/Pool", {
   make: Effect.gen(function* () {
     const resource = yield* Effect.acquireRelease(
       Console.log("Acquiring...").pipe(Effect.as("pool")),
@@ -65,7 +66,7 @@ Cache.layerWithoutDependencies Layer&lt;Cache, never, FileSystem&gt;</div>
 
 <h2>4. Testing: two seams, pick per test</h2>
 <p><strong>Seam A — swap the dependency, keep the real service.</strong> Provide <code>layerWithoutDependencies</code>, then provide a fake filesystem:</p>
-<pre><code>const FileSystemTest = FileSystem.layerNoop({
+<pre><code class="language-typescript">const FileSystemTest = FileSystem.layerNoop({
   readFileString: () => Effect.succeed("File Content..."),
 })
 
@@ -74,7 +75,7 @@ const runnable = program.pipe(
   Effect.provide(FileSystemTest),
 )</code></pre>
 <p><strong>Seam B — mock the service itself.</strong> Skip layers entirely and provide a hand-written implementation with <code>Cache.of({...})</code> + <code>Effect.provideService</code>. Right when you don't care about construction at all:</p>
-<pre><code>const runnable = program.pipe(
+<pre><code class="language-typescript">const runnable = program.pipe(
   Effect.provideService(Cache, Cache.of({
     lookup: () => Effect.succeed("Cache Content..."),
   })),
@@ -146,5 +147,7 @@ document.querySelectorAll('.quiz').forEach(q => {
   }));
 });
 </script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>

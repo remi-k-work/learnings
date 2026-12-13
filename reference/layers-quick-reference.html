@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Layers Quick Reference · Effect</title>
 <link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
 </head>
 <body>
 <main>
@@ -39,7 +40,7 @@
 <p class="muted">Rule: <code>provide</code> hides, <code>provideMerge</code> keeps. Don't use <code>provideMerge</code> as a make-it-compile tool.</p>
 
 <h2>Defining a service (official v4 pattern)</h2>
-<pre><code>class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
+<pre><code class="language-typescript">class Cache extends Context.Service&lt;Cache&gt;()("app/Cache", {
   make: Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem
     return { lookup: (k: string) =&gt; fs.readFileString(`cache/${k}`) }
@@ -97,5 +98,7 @@
 </ul>
 <footer>Covers Lessons 1–6 · Effect Services &amp; Layers series</footer>
 </main>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
 </body>
 </html>
