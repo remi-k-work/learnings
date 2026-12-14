@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 26 — Boundaries and reporting · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 26 · Error Management</p>
+<h1>Boundaries and reporting</h1>
+<p class="muted">Goal: translate what the caller can act on, report what a human must investigate — each exactly once, at the edge.</p>
+
+<p><a href="0025-accumulating-failures.html">Lesson 25</a> ended on a promise: "the HTTP layer can map <code>ValidationFailed</code> to a 422". This lesson is that layer. Every program has one place where domain errors stop being errors and become the outside world's vocabulary — a status code, an exit code, a rejected Promise. Get it wrong and nothing fails to compile: you get a 500 where a 404 belonged, an empty tracker during an outage, or a page at 3am for a request that was correctly rejected.</p>
+
+<h2>1. A boundary changes the vocabulary</h2>
+<div class="diagram">            inside the program                    outside the program
+
+  TodoNotFound        ──── translate ────▶   404  { message }
+  ValidationFailed    ──── translate ────▶   422  { issues }
+  StoreUnavailable    ──── translate ────▶   503  { message }
+
+  defect / interrupt  ──── NOT in E ─────▶   host default (500)
+        │
+        └────────────── observe ─────────▶  reporter: tracker, logs
+</div>
+<p>The two vocabularies are not translations of each other, and that is the point. <code>TodoNotFound</code> is a fact about your domain; <code>404</code> is a convention of HTTP. Only code that knows <em>both</em> can map one to the other without guessing — so the mapping belongs exactly there and nowhere else. <a href="https://effect.website/docs/v4/api/effect/ErrorReporter">[api]</a></p>
+<p>Two symmetrically wrong versions to recognise:</p>
+<ul>
+<li><strong>Leaking the outside in.</strong> A repository method returning <code>Response</code>, or failing with <code>NotFoundError</code> carrying a status code, so that callers can no longer reason in domain terms. <a href="0025-accumulating-failures.html">Lesson 25</a>'s error channel already told you why that hurts: <code>E</code> is the list of things a caller can act on.</li>
+<li><strong>Leaking the inside out.</strong> A handler that lets <code>TodoNotFound</code> escape to <code>runPromise</code> and hopes the framework understands it. It cannot: by then it is an anonymous rejection. <a href="0015-who-owns-the-process.html">Lesson 15</a> called this the 404 that becomes a 500.</li>
+</ul>
+<p>A test that works every time: <em>if I deleted the framework tomorrow, would this error type still make sense?</em> If yes, it is inside vocabulary. If it only makes sense as a status code, you have already crossed the boundary.</p>
+
+<h2>2. The finish line is <code>E = never</code></h2>
+<p>Translation is not finished when you have written the cases — it is finished when <strong>no typed error can escape</strong>. That is a type you can state, and stating it turns the compiler into your checklist:</p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class TodoNotFound extends Schema.TaggedError&lt;TodoNotFound&gt;()("TodoNotFound", {
+  id: Schema.String,
+  message: Schema.String
+}) {}
+
+class StoreUnavailable extends Schema.TaggedError&lt;StoreUnavailable&gt;()("StoreUnavailable", {
+  message: Schema.String
+}) {}
+
+type AppError = TodoNotFound | StoreUnavailable | ValidationFailed // defined in Lesson 25
+
+// Web-standard Response; the same shape inside Hono or Express adapters.
+const toResponse = (
+  effect: Effect.Effect&lt;Response, AppError&gt;
+): Effect.Effect&lt;Response&gt; =&gt;
+  effect.pipe(
+    Effect.catchTags({
+      TodoNotFound: (error) =&gt;
+        Effect.succeed(Response.json({ message: error.message }, { status: 404 })),
+      ValidationFailed: (error) =&gt;
+        Effect.succeed(Response.json({ issues: error.issues }, { status: 422 })),
+      StoreUnavailable: () =&gt;
+        Effect.succeed(Response.json({ message: "try again" }, { status: 503 }))
+    })
+  )</code></pre>
+<p>Look at what happens when the store later gains a <code>StoreTimeout</code>. The handler's type becomes <code>Effect&lt;Response, AppError | StoreTimeout&gt;</code>, which is <em>not assignable</em> to the parameter — and the compiler points at the one decision you have not made: what status does a timeout deserve? That is the whole value of the annotation. The boundary is a promise, and the promise is checked.</p>
+<p>Now the subtle part, because it is where people get a false sense of safety. <code>catchTags</code>' keys are <em>optional</em>: the signature is <code>{ [K in E["_tag"]]+?: handler }</code>, and unmatched tags simply stay in the result (<code>Exclude&lt;E, { _tag: keyof Cases }&gt;</code>, <code>Effect.ts:4998</code>). So the table itself never insists you finish. The insistence comes from declaring <code>Effect&lt;Response&gt;</code> and passing the effect to it.</p>
+<div class="callout"><strong><code>catch</code> reaches <code>never</code> too — and that is the trap.</strong> <code>Effect.catch(handler)</code> accepts every <code>E</code> it will ever see, so a catch-all that returns a 500 compiles today <em>and</em> tomorrow, when <code>StoreTimeout</code> arrives. The new error is silently absorbed by the old default. A catch-all at a leaf is fine; as the <em>boundary</em>, it converts "I forgot a case" into "production shows the wrong status".</div>
+<p>And a warning about the word "never": <code>E = never</code> means <em>no typed error can escape</em>. It does not mean the effect cannot fail. Defects and interruptions live in the <code>Cause</code>, which is not in the type (<a href="0017-the-two-channels.html">Lesson 17</a>). So the type closes the typed story and says nothing at all about the runtime one. Something has to watch that part — and that something is not a handler.</p>
+
+<h2>3. Reporting is an observer, not a recovery</h2>
+<p><code>Effect.withErrorReporting</code> reports the <code>Cause</code> to the reporters installed in the environment, and then gets out of the way. Its type is the tell:</p>
+<pre><code class="language-typescript">// Effect&lt;A, E, R&gt; -&gt; Effect&lt;A, E, R&gt;   (unchanged)
+const program = Effect.fail(new StoreUnavailable({ message: "db down" })).pipe(
+  Effect.withErrorReporting
+)
+// still Effect&lt;never, StoreUnavailable&gt;, and still exits as a failure</code></pre>
+<p>The implementation is <code>onError</code> plus a call to the reporters (<code>internal/effect.ts:7158</code>) — an <em>observation</em> that happens on the way out, like <a href="0021-transforming-and-observing-errors.html">Lesson 21</a>'s taps, but cause-level and defect-aware. It never changes what the effect does.</p>
+<p>A reporter is a callback with structure around it. <code>ErrorReporter.make</code> wraps your function; <code>ErrorReporter.layer([...])</code> installs it in the environment:</p>
+<pre><code class="language-typescript">import { ErrorReporter } from "effect"
+
+const sentry = ErrorReporter.make(({ error, severity, attributes }) =&gt; {
+  tracker.capture(error, { level: severity, tags: attributes })
+})
+
+export const ReportingLive = ErrorReporter.layer([sentry])</code></pre>
+<p>Two operational facts about that layer, both easy to miss:</p>
+<ul>
+<li><strong>With no reporter layer, reporting is a no-op.</strong> The current set defaults to empty and <code>reportCauseUnsafe</code> returns immediately (<code>internal/effect.ts:7186</code>). You can sprinkle <code>withErrorReporting</code> everywhere, ship it, and record precisely nothing.</li>
+<li><strong>A second reporter layer replaces the first</strong> unless you pass <code>{ mergeWithExisting: true }</code> (<code>ErrorReporter.ts:241</code>). Installing "one more reporter" can quietly uninstall the one you had.</li>
+</ul>
+<p>There is also a manual form for the case the automation cannot see — a failure you <em>handled</em> but still want on the record, like a fallback that kept the request alive:</p>
+<pre><code class="language-typescript">import { Cause, Effect, ErrorReporter } from "effect"
+
+const loadBanner = Effect.gen(function*() {
+  const banner = yield* fetchBanner.pipe(
+    Effect.catchTag("BannerUnavailable", (error) =&gt;
+      Effect.gen(function*() {
+        yield* ErrorReporter.report(Cause.fail(error)) // recorded, not rethrown
+        return defaultBanner
+      })
+    )
+  )
+  return banner
+})</code></pre>
+<p><code>ErrorReporter.report</code> requires nothing and never fails (<code>Effect&lt;void&gt;</code>, <code>ErrorReporter.ts:298</code>), so it composes anywhere. It is how you say "this was fine for the caller and still worth knowing".</p>
+<p>Finally, the order that matters. This is the library's own HTTP boundary, abridged — note which combinator comes first:</p>
+<pre><code class="language-typescript">// node_modules/effect/src/http-api/HttpApiBuilder.ts (abridged)
+handlerEffect.pipe(
+  Effect.withErrorReporting,          // 1. observe the original Cause
+  Effect.catch((error) =&gt; {           // 2. then translate it
+    if (HttpApiSchemaError.is(error)) return Effect.die(error)
+    return Effect.catch(
+      encodeError(error),
+      (schemaError) =&gt;
+        Respondable.isRespondable(error)
+          ? Respondable.toResponse(error)
+          : Effect.die(schemaError)
+    )
+  })
+)</code></pre>
+<p>Report first, translate second. The reporter wants the failure as it happened; the translator is about to replace it with a response, and a response has no <code>Cause</code>. Swap the order and the observer only ever sees what survived translation — which, at a total boundary, is nothing.</p>
+<div class="callout"><strong>The <code>Effect.die</code> in that snippet is a lesson of its own.</strong> A schema error while encoding your <em>own</em> response is not a caller problem; it means your contract is broken. So the boundary promotes it to a defect — 500, reported, investigated — instead of dressing it up as a 4xx. "Should never happen" is a defect even at the edge. See <a href="0022-sandboxing-and-cause.html">Lesson 22</a>.</div>
+
+<h2>4. What a report actually contains</h2>
+<p><code>ErrorReporter.make</code> does more than call your callback: it walks the flat <code>Cause</code> and resolves each reason into one report. The rules are small and worth knowing exactly.</p>
+<table>
+<tr><th>Cause contains</th><th>Your callback is invoked</th><th>Severity it receives</th></tr>
+<tr><td><code>Fail(e)</code></td><td>once, with <code>e</code> as a pretty <code>Error</code></td><td>annotation, else <code>"Info"</code></td></tr>
+<tr><td><code>Die(defect)</code></td><td>once, with the defect</td><td>annotation, else <code>"Info"</code></td></tr>
+<tr><td><code>Interrupt</code></td><td>never — skipped</td><td>—</td></tr>
+<tr><td>several reasons</td><td>once per reason</td><td>computed per error</td></tr>
+</table>
+<p>Read the second and third rows together, because they are the two surprises. <strong>Interruption is not an error</strong>, so cancellation never reaches the tracker — no shutdown storm on every deploy. And <strong>a defect is not automatically severe</strong>: severity comes from the error's own annotation, falling back to <code>"Info"</code> (<code>ErrorReporter.ts:504</code>). Nothing looks at whether the reason was a <code>Fail</code> or a <code>Die</code>. Rank is a judgment you supply, not a property the runtime infers.</p>
+<p>The pretty <code>Error</code> deserves a note too: its <code>name</code> is your <code>_tag</code>, its <code>message</code> is your <code>message</code> field, and your other fields are copied onto it. So the tracker groups by <code>StoreUnavailable</code>, displays <code>"db down"</code>, and still has <code>error.orderId</code> available.</p>
+<p>Two more behaviours, both verified by running them:</p>
+<ul>
+<li><strong>Duplicates are dropped by identity.</strong> The reporter keeps a <code>WeakSet</code> of causes and error objects; the same object reported twice yields one call (<code>ErrorReporter.ts:141-155</code>). This is per reporter instance, and it is identity — not equality.</li>
+<li><strong><code>{ defectsOnly: true }</code> silences typed failures entirely.</strong> It is a filter on "does this cause have a die reason", not a severity threshold. Reach for it when typed failures are already fully handled by a dedicated channel; used as a noise filter it will hide your 503s and keep only the crashes.</li>
+</ul>
+
+<h2>5. Annotating the errors that shouldn't page anyone</h2>
+<p>Three annotation keys live on the error class. They are plain properties, and they work on <code>Schema.TaggedError</code> like any other class member:</p>
+<pre><code class="language-typescript">import { ErrorReporter, Schema } from "effect"
+
+class TodoNotFound extends Schema.TaggedError&lt;TodoNotFound&gt;()("TodoNotFound", {
+  id: Schema.String,
+  message: Schema.String
+}) {
+  readonly [ErrorReporter.ignore] = true          // expected: never report
+}
+
+class PaymentDeclined extends Schema.TaggedError&lt;PaymentDeclined&gt;()("PaymentDeclined", {
+  orderId: Schema.String,
+  message: Schema.String
+}) {
+  readonly [ErrorReporter.severity] = "Warn" as const
+  readonly [ErrorReporter.attributes] = { team: "payments", orderId: this.orderId }
+}</code></pre>
+<p>The judgment behind each key:</p>
+<ul>
+<li><strong><code>ignore</code></strong> is about <em>expectation</em>, not importance. A 404, a 422, a 401 — outcomes the caller can act on — should not consume anyone's attention. The library applies exactly this rule to its own client errors: <code>HttpServerError.ts:143</code> sets <code>[ErrorReporter.ignore] = true</code>, and its wrapper class forwards the flag from the wrapped reason (<code>:75</code>).</li>
+<li><strong><code>severity</code></strong> answers "what should a human do at 3am?" — <code>"Info"</code> for a record, <code>"Warn"</code> for a trend, <code>"Error"</code>/<code>"Fatal"</code> for someone's phone. It can be a getter when it depends on the payload — the library uses exactly that trick for <code>HttpServerError</code>'s <code>ignore</code> flag (<code>:75</code>), and severity is read the same way — which is the honest way to say "a 500 from this class is an incident, a 400 is not".</li>
+<li><strong><code>attributes</code></strong> is for grouping: tenant, route, order id. Put the fields there that you will want to slice by when the alert fires.</li>
+</ul>
+<div class="callout"><strong>The design rule underneath:</strong> <code>ignore</code> and <code>severity</code> are claims about the <em>receiver's</em> reaction, and they belong on the error class because that is the only place that knows both the failure and its usual context. Deciding them at a <code>catch</code> site is deciding them again, differently, in every handler.</div>
+
+<h2>6. The anti-pattern: log and rethrow</h2>
+<p>The intuitive shape is to announce a failure at every layer as it travels up: log in the service, log in the use case, log in the handler. It feels diligent. It is the same bug reported three times, and it is why people conclude that error tracking is noisy.</p>
+<div class="diagram">log &amp; rethrow                          translate inward, report once
+
+  service   log + fail(e)  ->  #1        service   fail(StoreUnavailable)
+  use case  log + fail(e)  ->  #2        use case  mapError + rethrow
+  boundary  log + response  ->  #3        boundary  report  ->  once
+                                                                  translate -> response
+</div>
+<p>Deduplication saves you only when the object survives the journey. Re-failing the <em>same</em> error at three reporting boundaries produces one report; re-wrapping it into a new error at each layer produces three (<code>ErrorReporter.ts:141-155</code>). And re-wrapping is exactly what <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> taught you to do at each vocabulary change — so the two habits collide.</p>
+<pre><code class="language-typescript">// the loop this creates
+const withLogging = &lt;A, E, R&gt;(effect: Effect.Effect&lt;A, E, R&gt;) =&gt;
+  effect.pipe(
+    Effect.tapError((error) =&gt; Effect.logError(error)), // announce...
+    Effect.catch((error) =&gt; Effect.fail(error))          // ...and rethrow
+  )
+
+// and note what the tap costs: if the observation could fail, it would widen E
+</code></pre>
+<p>Here is the division of labour that avoids it:</p>
+<table>
+<tr><th>Job</th><th>Where it lives</th><th>Operator</th></tr>
+<tr><td>Translate upstream errors into domain vocabulary</td><td>the service that owns the abstraction</td><td><code>mapError</code>, <code>catchTag</code></td></tr>
+<tr><td>Translate domain errors into the outside shape</td><td>one adapter per entry point</td><td><code>catchTags</code> to <code>E = never</code></td></tr>
+<tr><td>Observe and report the whole <code>Cause</code></td><td>that same outermost adapter</td><td><code>withErrorReporting</code></td></tr>
+<tr><td>Record a handled-but-serious failure</td><td>wherever it is handled</td><td><code>ErrorReporter.report</code></td></tr>
+</table>
+<p>Middle layers translate; only the edge reports. The reason is structural: the edge is the last place that still holds a <code>Cause</code>, and the first place that knows what the outside world calls things. A layer that has neither should stay quiet.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Five boundaries. Commit to an answer before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the observer that reads like a handler</span><code>Effect.fail(new StoreUnavailable({ message: "db down" })).pipe(Effect.withErrorReporting)</code> — what is the error channel of the result, and does the effect still fail?</summary>
+<div class="answer">
+<p>Still <code>Effect&lt;never, StoreUnavailable&gt;</code>, and yes, it still fails. The operator is <code>onError</code> plus a report; both the type and the exit are untouched.</p>
+<p>The name makes the wrong reading almost inevitable: "with error reporting" sounds like "errors are now reported <em>instead of</em> raised". They are reported <em>as</em> they are raised. If a test of yours mocks an error and asserts that <code>withErrorReporting</code> made it disappear, the test is asserting the confusion — swap in <code>catch</code> or <code>orElseSucceed</code> if you actually wanted it gone. And before you trust it: is any reporter layer installed? With none, this is a no-op.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the crash that files itself as Info</span>With a reporter installed, <code>Effect.die(new Error("boom"))</code> runs under <code>withErrorReporting</code>. No annotations anywhere. What severity does the callback receive?</summary>
+<div class="answer">
+<p><code>"Info"</code> — the default. Severity is read from the <em>error object's</em> annotation, and the fallback is <code>"Info"</code>; whether the reason was a <code>Fail</code> or a <code>Die</code> is never consulted.</p>
+<pre><code class="language-typescript">class Crash extends Schema.TaggedError&lt;Crash&gt;()("Crash", {
+  message: Schema.String
+}) {
+  readonly [ErrorReporter.severity] = "Fatal" as const
+}</code></pre>
+<p>The trap is the intuition that a tracker "obviously" ranks a crash above a business error. It does not — it forwards a string you chose. Which means an unannotated defect in production may land in the tracker at the lowest severity your tooling has, and nobody's phone rings. If you care that something pages, annotate it, or set a severity at the reporter level for the defect case.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the 404 that pages someone</span>Your handler is <code>effect.pipe(Effect.withErrorReporting, Effect.catchTag("TodoNotFound", () =&gt; notFound()))</code>. A missing todo is correctly answered with a 404. Does the tracker see it?</summary>
+<div class="answer">
+<p>Yes. Reporting runs against the <em>original</em> cause, before <code>catchTag</code> replaces the failure with a success. "We handled it" is true for the caller and false for the observer.</p>
+<p>The fix is not to move the reporting inside the handled branch — then you lose reports for everything that escapes. The fix is to teach the error that it is expected: <code>[ErrorReporter.ignore] = true</code> on <code>TodoNotFound</code>. This is precisely why the library's own HTTP errors carry that flag for client errors.</p>
+<p>Note how this differs from <a href="0025-accumulating-failures.html">Lesson 25</a>'s wrap: translation is about what the caller receives, reporting is about what the operator learns. Both happen at the same edge, and they are not the same decision.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · three alerts, one bug</span>Three layers each catch the failure and <code>fail</code> a <em>new</em> error object in their own vocabulary. All three carry <code>withErrorReporting</code>. How many reports does the tracker get for one root cause?</summary>
+<div class="answer">
+<p>Three. Deduplication is by object identity, per reporter instance — and a fresh object at each layer is three identities.</p>
+<pre><code class="language-typescript">// one report: the same object travels
+Effect.fail(same).pipe(
+  Effect.withErrorReporting,
+  Effect.catch((e) =&gt; Effect.fail(e)),
+  Effect.withErrorReporting
+)</code></pre>
+<p>So "we have dedupe, we can report everywhere" is only true for a failure that is never re-wrapped — and re-wrapping is exactly what <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> recommends for vocabulary changes. The two rules combine into one: translate inward as often as you like, report once at the edge.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · the new error nobody noticed</span>The store service gains a <code>StoreTimeout</code>. The endpoint boundary is <code>Effect.catch(() =&gt; internalServerError())</code>. What breaks at compile time?</summary>
+<div class="answer">
+<p>Nothing. <code>catch</code> accepts any <code>E</code>, so the new tag is absorbed by the catch-all and every timeout becomes a 500 — and, if reporting is on, an incident report that looks like a server bug rather than a slow dependency.</p>
+<p>With <code>catchTags</code> plus a boundary declared as <code>Effect&lt;Response&gt;</code>, the same change is a compile error naming <code>StoreTimeout</code>, and you make the status decision once, deliberately. The catch-all is not <em>wrong</em> — a 500 for the truly unknown is right — but it should be the thing you add explicitly (<code>orElse</code>, or a final <code>catch</code> <em>after</em> a total table), not the thing that hides the decision.</p>
+<pre><code class="language-typescript">const toResponse = (effect: Effect.Effect&lt;Response, AppError&gt;): Effect.Effect&lt;Response&gt; =&gt;
+  effect.pipe(
+    Effect.catchTags({
+      TodoNotFound: () =&gt; Effect.succeed(notFound()),
+      ValidationFailed: (e) =&gt; Effect.succeed(unprocessable(e.issues)),
+      StoreUnavailable: () =&gt; Effect.succeed(unavailable())
+      // StoreTimeout: not handled -> the argument no longer typechecks
+    })
+  )</code></pre>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>Effect.withErrorReporting</code> returns an effect whose…</p>
+  <button class="opt">error type narrows to never</button>
+  <button class="opt">error type is completely unchanged</button>
+  <button class="opt">cause is discarded after reporting</button>
+  <button class="opt">success value is always replaced</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. A defect reported with no annotation arrives at the callback as…</p>
+  <button class="opt">Error, since defects are bugs</button>
+  <button class="opt">Fatal, since the fiber died</button>
+  <button class="opt">Info, the default fallback value</button>
+  <button class="opt">Warn, since defects are unexpected</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>withErrorReporting</code> placed before a <code>catchTag</code> that answers 404 means…</p>
+  <button class="opt">the handled failure is still reported</button>
+  <button class="opt">the failure is reported after handling</button>
+  <button class="opt">the failure is silently never reported</button>
+  <button class="opt">the failure becomes a runtime defect</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. The reporter drops a duplicate report based on…</p>
+  <button class="opt">the error message text</button>
+  <button class="opt">the fiber that failed</button>
+  <button class="opt">the status code returned</button>
+  <button class="opt">the error object identity</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">5. A typed error added to a service but not handled at a <code>catchTags</code> boundary…</p>
+  <button class="opt">becomes a defect at the boundary</button>
+  <button class="opt">remains in the effect error channel</button>
+  <button class="opt">is reported and then thrown away</button>
+  <button class="opt">compiles and quietly returns a success</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>The module is marked <code>@stability unstable</code>, so the API reference is the canonical description: <a href="https://effect.website/docs/v4/api/effect/ErrorReporter">ErrorReporter API reference</a> (effect.website v4). For the operator itself, read the JSDoc on <code>Effect.withErrorReporting</code> (<code>Effect.ts:9036</code>). The most instructive reading is the library using its own feature: <code>node_modules/effect/src/http-api/HttpApiBuilder.ts</code> around line 1053 shows the report-then-translate order, and <code>http/HttpServerError.ts</code> shows <code>ignore</code> applied to client errors. The boundary pattern also appears in the design note <code>_scratchpad/effect-error-handling.md</code> (sections "Error Boundaries" and "ErrorReporter (v4)").</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> (the <em>Boundary rules</em> table now carries the reporting rows). Next up: the <strong>capstone</strong> — one service, one endpoint, every Part II idea in a single file. Back to <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> if "observation never recovers" still feels slippery.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "should the reporter live in the app layer or be provided per request?" is a great next question.</div>
+
+<footer>Lesson 26 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

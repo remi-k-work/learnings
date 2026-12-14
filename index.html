@@ -43,6 +43,8 @@
   <li><a href="lessons/0023-retrying.html"><span class="num">LESSON 23</span>Retrying - <code>Effect.retry</code> with <code>{ times, while, until, schedule }</code>, backoff via <code>Schedule.exponential</code>/<code>spaced</code>/<code>jittered</code>, <code>retryOrElse</code>, and why defects never retry</a></li>
   <li><a href="lessons/0024-timing-out.html"><span class="num">LESSON 24</span>Timing out - a timeout is a race, not a check: <code>timeout</code>/<code>timeoutOption</code>/<code>timeoutOrElse</code>, why the source is interrupted, and how nesting with <code>retry</code> decides what you budget</a></li>
   <li><a href="lessons/0025-accumulating-failures.html"><span class="num">LESSON 25</span>Accumulating failures - <code>Effect.validate</code> and <code>Effect.partition</code>: report every broken field, why <code>E</code> becomes a <code>NonEmptyArray</code>, and why defects never join the list</a></li>
+  <li><a href="lessons/0026-boundaries-and-reporting.html"><span class="num">LESSON 26</span>Boundaries &amp; reporting - translate domain errors to the outside shape until <code>E = never</code>, observe the <code>Cause</code> with <code>withErrorReporting</code>/<code>ErrorReporter</code>, and annotate the errors that should not page anyone</a></li>
+  <li><a href="lessons/0027-capstone-one-endpoint-every-failure.html"><span class="num">LESSON 27</span>Capstone - one endpoint, every failure: <code>POST /register</code> that gathers, accumulates, budgets, retries, reports, and translates to <code>E = never</code>, with the whole Part II arc in one file</a></li>
 </ul>
 
 <h2>References</h2>

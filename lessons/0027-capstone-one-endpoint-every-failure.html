@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 27 — Capstone: one endpoint, every failure · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 27 · Capstone</p>
+<h1>One endpoint, every failure</h1>
+<p class="muted">Goal: see the whole Error Management arc converge — one request that gathers, accumulates, budgets, retries, translates, and reports, with the compiler checking every step.</p>
+
+<p><a href="0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a> closed Part I by <em>combining</em> what you already knew and adding nothing new. This lesson closes Part II the same way. A single endpoint — <code>POST /register</code> — walks through every idea from Lessons 17 to 26: a nested reason that gets translated, a fail-fast gather that keeps an outage honest, an accumulated list that becomes one error, a transient write that is budgeted and retried, and one edge where the <code>Cause</code> is reported and the result is translated until <code>E = never</code>. Nothing here is new. The payoff is that the pieces reduce to one sentence each.</p>
+
+<h2>1. The shape</h2>
+<div class="diagram">  POST /register { email, handle }
+        │
+        ▼
+  register — the use case                 (Lessons 23, 24, 25)
+        │  gather store facts    fail-fast  →  StoreUnavailable
+        │  validate every rule   accumulate →  ValidationFailed
+        │  create()              budget + retry while transient
+        ▼
+  handleRegister — the boundary           (Lesson 26)
+        │  withErrorReporting    observe the original Cause
+        │  catchTags             translate → 422 / 409 / 503
+        ▼
+     Response                    E = never</div>
+<p>Three stations, and each one changes the vocabulary exactly once. The <strong>service</strong> owns the abstraction, so it is the only place that knows both the storage words and the domain words (<a href="0021-transforming-and-observing-errors.html">Lesson 21</a>). The <strong>use case</strong> composes policy — what runs in parallel, what accumulates, what gets another attempt (<a href="0023-retrying.html">23</a>, <a href="0024-timing-out.html">24</a>, <a href="0025-accumulating-failures.html">25</a>). The <strong>edge</strong> is the last holder of a <code>Cause</code> and the first speaker of HTTP (<a href="0026-boundaries-and-reporting.html">26</a>). A layer with neither job should stay quiet.</p>
+
+<h2>2. The code</h2>
+<pre><code class="language-typescript">import { Context, Effect, ErrorReporter, Layer, Schema } from "effect"
+
+/* ── 1. Two error vocabularies ────────────────────────────────────────
+   The storage layer speaks in causes; the domain speaks in outcomes.
+   Only the service that owns the abstraction knows both of them. */
+
+class ConnectionFailed extends Schema.TaggedError&lt;ConnectionFailed&gt;()("ConnectionFailed", {
+  message: Schema.String
+}) {}
+
+class UniqueViolation extends Schema.TaggedError&lt;UniqueViolation&gt;()("UniqueViolation", {
+  constraint: Schema.String
+}) {}
+
+// One stable category; the precise cause rides inside `reason`. (Lesson 20)
+class QueryFailed extends Schema.TaggedError&lt;QueryFailed&gt;()("QueryFailed", {
+  sql: Schema.String,
+  reason: Schema.Union([ConnectionFailed, UniqueViolation])
+}) {}
+
+// The domain's vocabulary — everything register() may hand back. (Lesson 17)
+class EmailTaken extends Schema.TaggedError&lt;EmailTaken&gt;()("EmailTaken", {
+  constraint: Schema.String,
+  message: Schema.String
+}) {
+  readonly [ErrorReporter.ignore] = true            // 409 — expected
+}
+
+class FieldError extends Schema.TaggedError&lt;FieldError&gt;()("FieldError", {
+  field: Schema.String,                             // identity, not index (Lesson 25)
+  message: Schema.String
+}) {}
+
+class ValidationFailed extends Schema.TaggedError&lt;ValidationFailed&gt;()("ValidationFailed", {
+  issues: Schema.NonEmptyArray(FieldError)
+}) {
+  readonly [ErrorReporter.ignore] = true            // 422 — expected
+}
+
+class StoreUnavailable extends Schema.TaggedError&lt;StoreUnavailable&gt;()("StoreUnavailable", {
+  message: Schema.String
+}) {
+  readonly [ErrorReporter.severity] = "Warn" as const   // transient: watch, don't page
+}
+
+/* ── 2. The storage layer — fails in its own vocabulary ─────────────── */
+
+interface Row {
+  readonly id: number
+}
+
+class Database extends Context.Service&lt;Database&gt;()("app/Database", {
+  make: Effect.succeed({
+    query: Effect.fn("Database.query")(
+      (_sql: string): Effect.Effect&lt;ReadonlyArray&lt;Row&gt;, QueryFailed&gt; =&gt;
+        Effect.succeed&lt;ReadonlyArray&lt;Row&gt;&gt;([])         // a real one can QueryFail
+    )
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+/* ── 3. The Accounts service — translate upstream into the domain ───── */
+
+class Accounts extends Context.Service&lt;Accounts&gt;()("app/Accounts", {
+  make: Effect.gen(function*() {
+    const db = yield* Database
+
+    // Recover each nested reason; speak the domain's words instead.
+    // (Lessons 20 + 21 — a vocabulary change at the boundary that owns it.)
+    const translate = &lt;A, R&gt;(self: Effect.Effect&lt;A, QueryFailed, R&gt;) =&gt;
+      self.pipe(
+        Effect.catchReasons("QueryFailed", {
+          ConnectionFailed: (reason) =&gt;
+            Effect.fail(new StoreUnavailable({ message: reason.message })),
+          UniqueViolation: (reason) =&gt;
+            Effect.fail(new EmailTaken({
+              constraint: reason.constraint,
+              message: `${reason.constraint} already exists`
+            }))
+        })
+      )
+
+    return {
+      isTaken: Effect.fn("Accounts.isTaken")(function*(field: string, value: string) {
+        const rows = yield* translate(db.query(`SELECT id FROM users WHERE ${field} = '${value}'`))
+        return rows.length &gt; 0
+      }),
+      create: Effect.fn("Accounts.create")(function*(email: string) {
+        const rows = yield* translate(
+          db.query(`INSERT INTO users (email) VALUES ('${email}') RETURNING id`)
+        )
+        return { id: rows[0]?.id ?? 0, email }
+      })
+    } as const
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+/* ── 4. The use case — gather, then accumulate, then write ──────────── */
+
+interface RegisterInput {
+  readonly email: string
+  readonly handle: string
+}
+
+const register = Effect.fn("register")(function*(input: RegisterInput) {
+  const accounts = yield* Accounts
+
+  // (a) Gather the store-backed facts first. This is fail-fast, so a
+  // transient outage aborts with StoreUnavailable. (Lesson 25's test.)
+  const taken = yield* Effect.forEach(
+    [["email", input.email], ["handle", input.handle]] as const,
+    ([field, value]) =&gt;
+      accounts.isTaken(field, value).pipe(Effect.map((isTaken) =&gt; ({ field, value, isTaken }))),
+    { concurrency: 2 }
+  )
+
+  // (b) Now every rule is pure and independent, so accumulate them all —
+  // one round trip, every complaint at once. (Lesson 25)
+  const rules = [
+    { ok: input.email.includes("@"), field: "email", message: "must be an email" },
+    { ok: input.handle.length &gt;= 3, field: "handle", message: "must be longer" },
+    ...taken.map(({ field, value, isTaken }) =&gt; ({
+      ok: !isTaken,
+      field,
+      message: `${value} is already taken`
+    }))
+  ]
+
+  yield* Effect.validate(
+    rules,
+    (rule) =&gt;
+      rule.ok
+        ? Effect.void
+        : Effect.fail(new FieldError({ field: rule.field, message: rule.message })),
+    { discard: true }
+  ).pipe(
+    // Wrap the array once, so the boundary sees one tagged error. (Lesson 25)
+    Effect.catch((issues) =&gt; Effect.fail(new ValidationFailed({ issues })))
+  )
+
+  // (c) The write: a per-attempt budget, retried while transient. Translate
+  // the runtime's TimeoutError first, so the guard can see it and the
+  // boundary never learns the word. (Lessons 23, 24)
+  return yield* accounts.create(input.email).pipe(
+    Effect.timeout("2 seconds"),
+    Effect.catchTag("TimeoutError", () =&gt;
+      Effect.fail(new StoreUnavailable({ message: "the write timed out" }))
+    ),
+    Effect.retry({ times: 3, while: (error) =&gt; error._tag === "StoreUnavailable" })
+  )
+})
+// Effect&lt;{ id: number; email: string },
+//        ValidationFailed | EmailTaken | StoreUnavailable,
+//        Accounts&gt;
+
+/* ── 5. The boundary — report, then translate, until E = never ──────── */
+
+export const handleRegister = (
+  input: RegisterInput
+): Effect.Effect&lt;Response, never, Accounts&gt; =&gt;
+  register(input).pipe(
+    // 1. Observe the ORIGINAL cause, before translation replaces it. (Lesson 26)
+    Effect.withErrorReporting,
+    // 2. Translate the domain vocabulary into the outside world's.
+    Effect.catchTags({
+      ValidationFailed: (error) =&gt;
+        Effect.succeed(Response.json({ issues: error.issues }, { status: 422 })),
+      EmailTaken: (error) =&gt;
+        Effect.succeed(Response.json({ message: error.message }, { status: 409 })),
+      StoreUnavailable: (error) =&gt;
+        Effect.succeed(Response.json({ message: error.message }, { status: 503 }))
+    })
+  )
+// Effect&lt;Response, never, Accounts&gt; — the compiler checked every case.
+
+/* ── 6. Wiring — one reporter, one app layer ────────────────────────── */
+
+const sentry = ErrorReporter.make(({ error, severity, attributes }) =&gt; {
+  tracker.capture(error, { level: severity, tags: attributes })
+})
+
+export const AppLive = Layer.merge(
+  Accounts.layer.pipe(Layer.provide(Database.layer)),
+  ErrorReporter.layer([sentry])          // without this, reporting is a no-op (Lesson 26)
+)
+
+// Effect.runPromise(handleRegister(body).pipe(Effect.provide(AppLive)))</code></pre>
+<div class="callout"><strong>The one ordering in step (a) and (b) that is a judgment, not a rule.</strong> Gathering first means the store is hit even when a format rule was already going to fail. The alternative — run the pure rules first, then hit the store — fails faster in the common case. Both keep the important property intact: effectful gathering stays <em>outside</em> the accumulation, because a <code>StoreUnavailable</code> is not a field error and must not be collected into one.</div>
+
+<h2>3. Follow the failure through the type</h2>
+<p>Read the code again, but watch only <code>E</code>. Every operator either shrinks, reshapes, or holds the channel — and the row where it becomes <code>never</code> is the promise the boundary keeps.</p>
+<table>
+<tr><th>Stage</th><th>Operator</th><th><code>E</code> afterwards</th></tr>
+<tr><td><code>db.query(sql)</code></td><td>—</td><td><code>QueryFailed</code></td></tr>
+<tr><td><code>translate(...)</code></td><td><code>catchReasons</code></td><td><code>StoreUnavailable | EmailTaken</code></td></tr>
+<tr><td>gather the taken-set</td><td><code>forEach</code> (fail-fast)</td><td><code>StoreUnavailable | EmailTaken</code></td></tr>
+<tr><td>accumulate the rules</td><td><code>validate</code> → <code>catch</code></td><td><code>ValidationFailed</code></td></tr>
+<tr><td><code>create(email)</code></td><td>—</td><td><code>StoreUnavailable | EmailTaken</code></td></tr>
+<tr><td>budget the write</td><td><code>timeout</code></td><td>adds <code>TimeoutError</code></td></tr>
+<tr><td>translate the timeout</td><td><code>catchTag</code></td><td><code>StoreUnavailable | EmailTaken</code></td></tr>
+<tr><td>retry the write</td><td><code>retry</code></td><td>unchanged</td></tr>
+<tr><td>observe the edge</td><td><code>withErrorReporting</code></td><td>unchanged</td></tr>
+<tr><td>translate the edge</td><td><code>catchTags</code></td><td><code>never</code></td></tr>
+</table>
+<p>Two rows are worth pausing on. <code>retry</code> and <code>withErrorReporting</code> are the operators that change <em>nothing</em> in the type — one adds attempts, the other adds an observation, and neither is a recovery. And the timeout row is why the <code>catchTag</code> sits <em>between</em> <code>timeout</code> and <code>retry</code>: it turns the runtime's <code>TimeoutError</code> into <code>StoreUnavailable</code> so the retry guard matches it, and so the word never reaches the HTTP table.</p>
+
+<h2>4. What the compiler checks, and what only you can</h2>
+<p>The boundary is declared <code>Effect&lt;Response, never, Accounts&gt;</code>, so the compiler enforces the translation table:</p>
+<ul>
+<li><strong>Checked.</strong> Every tag in <code>E</code> has a handler, or the effect is not assignable to the declared return type. Add a <code>RateLimited</code> error to <code>Accounts</code> and the build breaks at exactly one place — the boundary — naming the decision you have not made. (<a href="0026-boundaries-and-reporting.html">Lesson 26</a> §2)</li>
+<li><strong>Not checked: order.</strong> Swapping <code>withErrorReporting</code> and <code>catchTags</code> produces identical types. But with the translation first, every failure is already a success by the time the observer runs — the tracker sees nothing. Report the <code>Cause</code>, then translate it.</li>
+<li><strong>Not checked: nesting.</strong> <code>timeout</code> inside <code>retry</code> is a fresh budget per attempt; outside, one budget for the whole loop. Both typecheck; they mean different things. (<a href="0024-timing-out.html">Lesson 24</a> §6)</li>
+<li><strong>Not checked: reality.</strong> <code>E = never</code> says <em>no typed error escapes</em> — not "nothing can go wrong". A bug in <code>create</code> still throws, and the defect travels in the <code>Cause</code>, which was never in the type. The only thing watching that channel is <code>withErrorReporting</code>. (<a href="0017-the-two-channels.html">Lessons 17</a>, <a href="0022-sandboxing-and-cause.html">22</a>)</li>
+</ul>
+<p>That division is the whole course in one line: <strong>the compiler checks the vocabulary; you check the placement.</strong></p>
+
+<h2>5. The whole arc on one screen</h2>
+<table>
+<tr><th>Lesson</th><th>The one thing it added</th></tr>
+<tr><td>17</td><td><code>E</code> is the recoverable contract; defects live in the <code>Cause</code></td></tr>
+<tr><td>18</td><td>Failures as values: <code>result</code>, <code>option</code>, <code>exit</code>, <code>match</code></td></tr>
+<tr><td>19</td><td>A selective catch removes exactly what it handled from <code>E</code></td></tr>
+<tr><td>20</td><td>One stable category, a precise tagged error in the <code>reason</code></td></tr>
+<tr><td>21</td><td><code>mapError</code> and taps <em>reshape</em> a failure; they never recover</td></tr>
+<tr><td>22</td><td><code>sandbox</code> lifts the whole <code>Cause</code> into <code>E</code> to inspect it</td></tr>
+<tr><td>23</td><td>Retry transient failures only; defects and interrupts never retry</td></tr>
+<tr><td>24</td><td>A timeout is a race with a budget, not a measurement</td></tr>
+<tr><td>25</td><td>Accumulation lifts <code>E</code> into a <code>NonEmptyArray</code> — all at once</td></tr>
+<tr><td>26</td><td>Translate to <code>E = never</code>; report the <code>Cause</code> once, at the edge</td></tr>
+<tr><td>27</td><td>Combine: one endpoint that does all of the above</td></tr>
+</table>
+<p>That is the arc: <em>two channels → values → recovery → reasons → transform → sandbox → retry → timeout → accumulate → boundary → <strong>combine</strong></em>. The mind it builds is the mission's — read an error channel and predict, without running anything, which failures can be handled where.</p>
+
+<h2>6. Drills — combine first, then reveal</h2>
+<p>Five interactions. Each one fails only when two lessons meet, so predict before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the edge in the wrong order</span>A reviewer swaps the two lines at the boundary: <code>catchTags</code> first, then <code>withErrorReporting</code>. A <code>StoreUnavailable</code> occurs. Does the response change — and does the tracker still see it?</summary>
+<div class="answer">
+<p>The response is identical — a 503 either way, because <code>catchTags</code> handles the same error regardless of what wraps it. What changes is the observer: with the translation first, the failure has already been replaced by <code>Effect.succeed(Response…)</code>. The effect now <em>succeeds</em>, so <code>withErrorReporting</code> is handed a success and reports <strong>nothing</strong>.</p>
+<p>The two orders have identical types, which is why no compiler catches this. But the purpose of reporting is to see the failure <em>as it happened</em>, and translation is precisely what destroys that. Report the <code>Cause</code>, then translate it — never the other way round.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the timeout the retry cannot see</span>You delete the <code>Effect.catchTag("TimeoutError", …)</code> line, leaving <code>timeout("2 seconds")</code> then <code>retry({ times: 3, while: (e) =&gt; e._tag === "StoreUnavailable" })</code>. A store that hangs on every attempt now behaves how — and does the endpoint still compile?</summary>
+<div class="answer">
+<p>Exactly <strong>one attempt</strong>. The timeout fires, produces a <code>TimeoutError</code>, and the <code>while</code> predicate matches only <code>StoreUnavailable</code> — so the retry declines. And the <code>TimeoutError</code> then reaches a boundary whose <code>catchTags</code> has no such key, so the declared <code>Effect&lt;Response, never&gt;</code> no longer typechecks: the build breaks at the edge.</p>
+<p>That one translation was doing two jobs at once. It let the guarded retry <em>see</em> a retryable failure (otherwise a hanging dependency gets zero retries), and it kept the boundary's vocabulary closed. This is <a href="0023-retrying.html">Lessons 23</a> and <a href="0024-timing-out.html">24</a> meeting <a href="0026-boundaries-and-reporting.html">26</a>: translate at the layer that understands the budget, not at the HTTP table.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the array that escapes the wrap</span>You delete the <code>catch((issues) =&gt; Effect.fail(new ValidationFailed({ issues })))</code> wrap, so <code>NonEmptyArray&lt;FieldError&gt;</code> stays in <code>E</code>. What happens at the boundary?</summary>
+<div class="answer">
+<p>The boundary call does not typecheck. <code>catchTags</code> matches on <code>_tag</code>, and an array has none — <code>Tags&lt;NonEmptyArray&lt;FieldError&gt;&gt;</code> collapses to <code>never</code>, so the call is rejected (<a href="0025-accumulating-failures.html">Lesson 25</a> §6). <code>withErrorReporting</code>, one step earlier, has no <code>_tag</code> to name either.</p>
+<p>The array is a <em>transport</em> shape — perfect as the 422 body — while an error type is a <em>concept</em> the rest of the application reasons about. Wrap once, at the layer that owns the vocabulary, and everything downstream stays in domain terms.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · three faults, how many reports</span>One request fails three accumulated rules. A reporter is installed. How many times does its callback fire — three, one, or none?</summary>
+<div class="answer">
+<p><strong>None</strong> — for two independent reasons, both part of this lesson.</p>
+<p>First, the three rule failures never become three errors. <code>validate</code> collects them into a single <code>NonEmptyArray</code>, and the wrap turns that into <em>one</em> <code>ValidationFailed</code> — one error object, so the per-reason reporter has one thing to consider, not three. Second, <code>ValidationFailed</code> carries <code>[ErrorReporter.ignore] = true</code>, because a 422 is an outcome the caller can act on, and <code>isIgnored</code> skips it entirely.</p>
+<p>So accumulation collapses N failures into one error, and the annotation removes that one from the tracker. Neither decision is visible in the response — both are exactly the kind of judgment the type system leaves to you. (<a href="0025-accumulating-failures.html">Lesson 25</a> + <a href="0026-boundaries-and-reporting.html">26</a>)</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · what "never" still promises</span><code>handleRegister</code> is typed <code>Effect&lt;Response, never, Accounts&gt;</code>. A bug makes <code>Accounts.create</code> throw while it maps the row. Does the caller receive a <code>Response</code>?</summary>
+<div class="answer">
+<p>No. A thrown exception is a <strong>defect</strong>, and defects never travel in <code>E</code> — they live in the runtime <code>Cause</code> (<a href="0017-the-two-channels.html">Lesson 17</a>). <code>catchTags</code> handles typed errors only, so it never runs; the fiber dies and the promise rejects with the defect.</p>
+<p><code>E = never</code> is a statement about the <em>typed</em> channel: no expected error escapes. It is not a claim that nothing can go wrong. The <code>withErrorReporting</code> line is the only witness to that other channel — which is exactly why the boundary reports at all, and why the order in Drill 1 matters.</p>
+</div>
+</details>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. The boundary declares <code>Effect&lt;Response&gt;</code> so that…</p>
+  <button class="opt">no typed error can escape</button>
+  <button class="opt">no defect can ever occur</button>
+  <button class="opt">every failure becomes a success</button>
+  <button class="opt">the cause is fully erased</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. At the edge, <code>withErrorReporting</code> must come before <code>catchTags</code> because…</p>
+  <button class="opt">the tracker needs the translated response</button>
+  <button class="opt">the response contains the original cause</button>
+  <button class="opt">the reporter needs the original cause</button>
+  <button class="opt">the catch removes the error type</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>Effect.timeout</code> sits inside the retry so that…</p>
+  <button class="opt">the retry shares one total budget</button>
+  <button class="opt">the timeout retries only on success</button>
+  <button class="opt">the source is never interrupted here</button>
+  <button class="opt">each attempt gets a fresh budget</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. Three broken rules reach the boundary as…</p>
+  <button class="opt">three separate tagged FieldError error values</button>
+  <button class="opt">one ValidationFailed wrapping the entire array</button>
+  <button class="opt">a union listing every broken field</button>
+  <button class="opt">a Cause holding all field errors</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">5. <code>ValidationFailed</code> sets <code>[ErrorReporter.ignore] = true</code> because a 422 is…</p>
+  <button class="opt">a bug that must always page</button>
+  <button class="opt">a status only the server sets</button>
+  <button class="opt">an expected outcome that never pages</button>
+  <button class="opt">a defect the runtime recovered from</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Every piece is drawn from a page you have already read; the capstone adds only the wiring. Re-read the two ends: <a href="https://effect.website/docs/v4/error-management/expected-errors.md">Expected Errors</a> for the channel and nested reasons, and <a href="https://effect.website/docs/v4/error-management/retrying.md">Retrying</a> with <a href="https://effect.website/docs/v4/error-management/timing-out.md">Timing Out</a> for the budget. For the reporting half, the <a href="https://effect.website/docs/v4/api/effect/ErrorReporter">ErrorReporter API</a> and the library's own boundary in <code>node_modules/effect/src/http-api/HttpApiBuilder.ts</code> (~line 1053, report-then-translate). The whole series is compressed into one page at the <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>; its sibling covers the other half of the mission.</p>
+
+<p>Companion references: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> · <a href="../reference/layers-quick-reference.html">Layers Quick Reference</a>. If a single row of the stage table still feels slippery, the numbered lesson beside it is the place to go back to — the <a href="../index.html">index</a> is the door, and every lesson ends with its own drills and primary source.</p>
+
+<div class="callout">That is the arc: <em>two channels → values → recovery → reasons → transform → sandbox → retry → timeout → accumulate → boundary → combine</em>. Questions still open, or a piece that never quite clicked? Tell me the lesson number. And when you want to test this for real, try writing the same endpoint against a real store and see which of <code>E</code>'s three cases you actually hit in production.</div>
+
+<footer>Lesson 27 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

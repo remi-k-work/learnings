@@ -24,6 +24,9 @@
   Eleven-page official guide — `expected-errors`, `unexpected-errors`, `fallback`, `matching`, `retrying`, `timing-out`, `sandboxing`, `error-accumulation`, `error-channel-operations`, `parallel-and-sequential-errors`, `yieldable-errors` (mirrored to `_scratchpad/error-docs/`). Use for: authoritative semantics for the Error Management series (Lessons 17+).
 - Local design note: `_scratchpad/effect-error-handling.md`
   Skill-style v4 error guide: v3→v4 API rename tables, error-class decision tree, `catchTag(s)`/`catchReason(s)`/`unwrapReason`, Cause structure, `ErrorReporter`, domain/boundary patterns. Note: prose uses `Data.TaggedError`; version claims are v4-wide (spot-checked clean against 4.2.1). Use for: the rename table and boundary patterns.
+- [Effect API reference: ErrorReporter (v4)](https://effect.website/docs/v4/api/effect/ErrorReporter)
+  Canonical description of the reporting API (`@stability unstable`): `make`, `layer`, `report`, `CurrentErrorReporters`, and the `ignore`/`severity`/`attributes` annotations. Use for: Lessons 26+ and any boundary/observability question.
+- Library reporting implementation: `node_modules/effect/src/ErrorReporter.ts`, `internal/effect.ts` (`withErrorReporting` @7158, `reportCauseUnsafe` @7186), and its real use in `http-api/HttpApiBuilder.ts` (~1053, report-then-translate) + `http/HttpServerError.ts` (client errors carry `ErrorReporter.ignore`). Use for: predicting exact runtime behaviour — these were verified by executing programs with `tsx`.
 - Library error examples: `node_modules/effect/ai-docs/src/01_effect/04_errors/` (`01_error-handling.ts`, `10_catch-tags.ts`, `20_reason-errors.ts`)
   Canonical `Schema.TaggedError` + `catchTag`/`catchTags`/`catchReason(s)`/`unwrapReason`. Use for: first-party code shapes (Lesson 17+).
 
