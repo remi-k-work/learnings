@@ -14,6 +14,12 @@
   Ground truth for API signatures and behavior. Use `git show effect@4.2.1:packages/effect/src/Layer.ts` and `Context.ts`. Use for: verifying claims, reading source when docs are ambiguous.
 - Local design notes: `_scratchpad/effect-layer-design.md`, `_scratchpad/effect-service-implementation.md`
   Opinionated project conventions (naming, memoization nuances). Note: user prefers the **official docs pattern** (`make:` + static `layer`) over the scratchpad's empty-class convention. Use for: tradeoff discussions, not as house style.
+- Local skill note: `_scratchpad/effect-managed-runtime.md`
+  ManagedRuntime integration guide across Hono/Express/Lambda/Workers, including ownership choice (`runMain` vs `Layer.launch` vs `ManagedRuntime`), host-shaped runtime lifetimes, disposal ordering, and boundary error handling. Targets effect@4.1.7 and cites `ai-docs/src/03_integration/...` — both stale (we're on 4.2.1; the folder is `04_integration`). API surface spot-checked clean against 4.2.1. Use for: deployment-shape patterns; drove Lesson 15.
+- Library running examples: `node_modules/effect/ai-docs/src/01_effect/06_running/10_run-main.ts`, `.../20_layer-launch.ts`
+  Canonical entry-point shapes — `NodeRuntime.runMain` (installs SIGINT/SIGTERM) and `Layer.launch` as a long-running app. Use for: the "who owns the process" decision (Lesson 15).
+- Library resource + integration examples: `node_modules/effect/ai-docs/src/01_effect/05_resources/30_layer-map.ts`, `.../04_integration/10_managed-runtime.ts`
+  `LayerMap.Service` with a per-tenant `DatabasePool` factory (idle TTL), and the `ManagedRuntime` + Hono handler. Use for: the capstone that combines them — one handler, per-tenant pools (Lesson 16).
 
 ## Wisdom (Communities)
 

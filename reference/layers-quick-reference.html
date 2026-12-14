@@ -26,8 +26,8 @@
 <tr><td><code>Layer.effect(Tag, eff)</code></td><td>Effectful construction (default for real services); handles Scope automatically in v4</td></tr>
 <tr><td><code>Layer.effectContext(eff)</code></td><td>One acquisition provides several services</td></tr>
 <tr><td><code>Layer.effectDiscard(eff)</code></td><td>Acquisition that provides no service (e.g. forked worker)</td></tr>
-<tr><td><code>Layer.unwrap(effOfLayer)</code></td><td>Config/discovery chooses the layer at runtime</td></tr>
-<tr><td><code>Layer.suspend(() =&gt; layer)</code></td><td>Defer evaluation — only for real import cycles / module-eval hazards</td></tr>
+<tr><td><code>Layer.unwrap(effOfLayer)</code></td><td>Config/discovery chooses the layer at runtime (effectful choice; the effect's requirements and errors join the layer)</td></tr>
+<tr><td><code>Layer.suspend(() =&gt; layer)</code></td><td>Defer evaluation of a layer <em>value</em> — lazy runtime choice from plain values, or module-init/import-cycle hazards</td></tr>
 </table>
 
 <h2>Composition</h2>
@@ -95,13 +95,95 @@
 <li>Forked memo maps (<code>Layer.forkMemoMap</code>) see parent allocations but don't write back</li>
 </ul>
 
+<h2>Construction failures</h2>
+<ul>
+<li><code>Layer&lt;Out, Error, In&gt;</code> — the middle type is <em>construction</em> failure, not runtime errors (Lesson 9)</li>
+<li><code>Layer.effect(Service, make)</code> inherits whatever error <code>make</code> can produce</li>
+<li><code>Layer.tap(f)</code> / <code>tapError(f)</code> / <code>tapCause(f)</code> — observe only; signature unchanged</li>
+<li><code>Layer.catch(f)</code> → <code>Layer&lt;ROut &amp; ROut2, E2, RIn | RIn2&gt;</code> recovers every typed error</li>
+<li><code>Layer.catchTag(tag, f)</code> — recovers one tag; that tag is subtracted from the error type</li>
+<li><code>Layer.catchCause(f)</code> — also catches defects/interruption; finalizers of the failed layer run before the fallback is acquired</li>
+<li><code>Layer.orDie</code> — turns failures into defects, error type becomes <code>never</code></li>
+<li>Retry is orthogonal: <code>Effect.retry(make, options)</code> inside <code>make</code> decides whether construction fails at all</li>
+</ul>
+
+<h2>Service lifecycle &amp; scopes</h2>
+<ul>
+<li><code>make</code> may use <code>Effect.acquireRelease</code> / <code>Effect.addFinalizer</code>; <code>Layer.effect</code> strips <code>Scope</code> from the layer's requirements</li>
+<li><code>Layer.build(self)</code> → <code>Effect&lt;Context.Context&lt;ROut&gt;, E, RIn | Scope.Scope&gt;</code></li>
+<li><code>Effect.provide(program, layer)</code> — released when the program completes</li>
+<li><code>Effect.scoped(Layer.build(layer))</code> — released at the end of that block</li>
+<li><code>Layer.launch(layer)</code> → <code>Effect&lt;never, E, RIn&gt;</code>; builds then <code>Effect.never</code>. Fork it (<code>Effect.runFork</code>); interrupting the fiber closes the scope and runs finalizers. Never <code>await</code> it</li>
+<li>Resources share like services: one acquire/release per <code>MemoMap</code> per layer identity (Lesson 3)</li>
+</ul>
+
+<h2>Choosing layers at runtime</h2>
+<ul>
+<li><code>Layer.suspend(() =&gt; layer)</code> → <code>Layer&lt;A, E, R&gt;</code> — factory evaluated on first build, result memoized. For lazy <em>values</em> (flags, sync env reads) or module-init/import-cycle hazards</li>
+<li><code>Layer.unwrap(effectOfLayer)</code> → <code>Layer&lt;A, E | E1, R1 | Exclude&lt;R, Scope.Scope&gt;&gt;</code> — run an Effect, then build the layer it returns. For effectful choices (read <code>Config</code>, ask a service)</li>
+<li>The effect's error joins the layer's construction error; its requirements join the layer's requirements (default services like <code>ConfigProvider</code> add none)</li>
+<li>The chosen layer is still an ordinary layer to <code>merge</code> / <code>provide</code>; sharing and lifetime rules are unchanged</li>
+</ul>
+
+<h2>Testing with layers</h2>
+<ul>
+<li>Seam A — real logic, fake I/O: <code>Service.layerWithoutDependencies.pipe(Layer.provide(Dep.layerNoop({...})))</code></li>
+<li>Seam B — replace a service: <code>Effect.provideService(Service, Service.of({...}))</code> (scoped, never global)</li>
+<li>Seam C — partial mock: <code>Layer.mock(Service, { someMethods })</code>; omitted methods die with <code>UnimplementedError</code> when called</li>
+<li><code>@effect/vitest</code>: <code>it.effect</code> for generator tests; <code>layer(TestLayer)("name", (it) =&gt; {...})</code> builds once per block and tears down in <code>afterAll</code></li>
+<li>Shared layer ⇒ shared allocated state: a <code>Ref</code> built in the layer persists across tests in the block (same identity rule as Lesson 3). Isolate with per-test <code>provide</code> or <code>Layer.fresh</code></li>
+<li>Test-only services (e.g. a <code>Ref</code> store) pair well with <code>Layer.provideMerge</code> so tests can read both the service and its state</li>
+</ul>
+
+<h2>Keyed resources (LayerMap)</h2>
+<ul>
+<li><code>LayerMap&lt;K, I, E&gt;</code> — a cached map of scoped services, one entry per key; built lazily, released on idle TTL / invalidate / scope close (backed by <code>RcMap</code>)</li>
+<li><code>class M extends LayerMap.Service&lt;M&gt;()("id", { lookup: (key) =&gt; Layer, idleTimeToLive: "1 minute" }) {}</code>; or a fixed <code>layers: { ... }</code> record (key type becomes <code>keyof layers</code>)</li>
+<li><code>M.get(key)</code> → <code>Layer&lt;I, E, M&gt;</code> (ordinary layer, composes normally); <code>M.layer</code> provides the map; <code>M.layerNoDeps</code></li>
+<li><code>M.invalidate(key)</code> forces a rebuild · <code>M.contextEffect(key)</code> / <code>contextEffectOption(key)</code> read the entry's context</li>
+<li>Keyed resource factories should use <code>Effect.acquireRelease</code> so each entry has a real lifetime</li>
+<li><strong>Unstable:</strong> <code>LayerMap</code> is <code>@stability unstable</code> in effect@4.2.1</li>
+</ul>
+
+<h2>Bridging to the outside (ManagedRuntime)</h2>
+<ul>
+<li><code>ManagedRuntime.make(layer, { memoMap? })</code> → <code>ManagedRuntime&lt;R, ER&gt;</code>; the layer argument must have requirements <code>never</code> (fully wired)</li>
+<li>Builds lazily on first run, caches the context, owns the layer's scope</li>
+<li>Runners: <code>runPromise</code> / <code>runPromiseExit</code> / <code>runSync</code> / <code>runSyncExit</code> / <code>runCallback</code> / <code>runFork</code></li>
+<li><code>dispose()</code> (Promise) · <code>disposeEffect</code> (Effect) · <code>[Symbol.asyncDispose]</code> for <code>await using</code>; a disposed runtime cannot be reused</li>
+<li>A failed layer build is cached too — retry inside the layer, or dispose and make a new runtime</li>
+<li>Optional <code>memoMap</code> (e.g. <code>Layer.makeMemoMapUnsafe()</code>) shares layer instances across builds (Lesson 3)</li>
+</ul>
+
+<h2>Who owns the process? (ownership &amp; lifetime)</h2>
+<ul>
+<li><code>NodeRuntime.runMain(program)</code> / <code>BunRuntime.runMain(program)</code> — Effect owns the process; installs <code>SIGINT</code>/<code>SIGTERM</code>, shutdown automatic</li>
+<li><code>NodeRuntime.runMain(Layer.launch(AppLive))</code> — the whole app as layers; <code>Layer.launch</code> turns a layer into a long-running <code>Effect</code>, wrapped by <code>runMain</code></li>
+<li><code>ManagedRuntime.make(AppLive)</code> — the host owns the process; <em>you</em> wire shutdown and call <code>dispose()</code></li>
+<li>Runtime lifetime = lifetime of every resource the layer acquired. Long-lived server → module scope, dispose on signal · Lambda → warm module-scope runtime, not per invocation · Edge/Workers with request bindings → per request, dispose in <code>finally</code></li>
+<li><code>dispose()</code> is ordered: interrupt runtime fibers → wait for their finalizers → release layer resources. Runs uninterruptibly; overlapping calls await; runtime-owned fibers/finalizers don't wait (avoids deadlock)</li>
+<li>Handle typed errors <strong>inside</strong> the pipeline (<code>Effect.catchTag</code>) before <code>runPromise</code>, so the framework maps a value to a status, not an untyped rejection</li>
+<li>Boundary helpers: <code>ManagedRuntime.Services&lt;typeof rt&gt;</code> · <code>ManagedRuntime.Error&lt;typeof rt&gt;</code> · <code>isManagedRuntime(value)</code> (a disposed runtime still passes — doesn't prove usable)</li>
+</ul>
+
+<h2>Putting it together — runtime + keyed resources (capstone)</h2>
+<ul>
+<li>Runtime provides the map (<code>ManagedRuntime.make(PoolMap.layer)</code>); each handler supplies only the key: <code>runtime.runPromise(program.pipe(Effect.provide(PoolMap.get(tenantId))))</code></li>
+<li>The inner program stays tenant-agnostic — keyed-ness lives entirely at the edge (Lesson 13)</li>
+<li><code>PoolMap.get(key)</code> is <code>Layer.effectContext(RcMap.get(...))</code>: providing it <em>retains</em> an entry for the effect's lifetime and releases it at the end. <code>idleTimeToLive</code> is what keeps the pool alive <em>between</em> requests; with no/zero TTL it would be released per request</li>
+<li>Cancelling a request only drops its reference — it never destroys an entry others may use. Only TTL expiry, <code>invalidate(key)</code>, or runtime <code>dispose()</code> closes a pool</li>
+<li>A <code>LayerMap</code> forks a <em>child</em> of the current memo map (<code>Layer.CurrentMemoMap.forkOrCreate</code>); the runtime's <code>memoMap</code> is the parent. Shared services are reused, per-key parts are isolated — for free</li>
+<li>Force isolation with <code>Layer.fresh(layer)</code> (new instance) or <code>Layer.forkMemoMapUnsafe(parent, { fresh: [...] })</code> (isolate a subtree; <code>fresh</code> since 4.2.0)</li>
+</ul>
+
 <h2>Sources</h2>
 <ul>
 <li><a href="https://effect.website/docs/v4/requirements-management/layers.md">effect.website — Managing Layers (v4)</a></li>
 <li>Local: <code>.repos/effect</code> → <code>git show effect@4.2.1:packages/effect/src/Layer.ts</code></li>
 <li>Style guide: <code>node_modules/effect/AGENTS.md</code> → Effect writing guide (<code>Effect.fn</code>, services, error handling)</li>
+<li>Worked examples: <code>node_modules/effect/ai-docs/src/**</code> (mirrored at <a href="https://github.com/Effect-TS/effect/tree/main/ai-docs/src">github.com/Effect-TS/effect/ai-docs/src</a>) — layer composition, unwrap, LayerMap, ManagedRuntime, testing</li>
 </ul>
-<footer>Covers Lessons 1–8 · Effect Services &amp; Layers series · Practice: <a href="../lessons/0008-practice-wiring-layer-graphs.html">Lesson 8</a></footer>
+<footer>Covers Lessons 1–15 · Effect Services &amp; Layers series · Practice: <a href="../lessons/0008-practice-wiring-layer-graphs.html">Lesson 8</a> · Errors: <a href="../lessons/0009-when-layers-fail.html">Lesson 9</a> · Lifecycle: <a href="../lessons/0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a> · Runtime choice: <a href="../lessons/0011-choosing-layers-at-runtime.html">Lesson 11</a> · Testing: <a href="../lessons/0012-testing-with-mock-layers.html">Lesson 12</a> · LayerMap: <a href="../lessons/0013-keyed-resources-with-layermap.html">Lesson 13</a> · ManagedRuntime: <a href="../lessons/0014-managed-runtime.html">Lesson 14</a> · Ownership: <a href="../lessons/0015-who-owns-the-process.html">Lesson 15</a> · Capstone: <a href="../lessons/0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a></footer>
 </main>
 <script src="../assets/highlight.min.js"></script>
 <script>hljs.highlightAll();</script>

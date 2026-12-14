@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 14 — ManagedRuntime: wiring layers into non-Effect code · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 14</p>
+<h1><code>ManagedRuntime</code>: wiring layers into non-Effect code</h1>
+<p class="muted">Goal: build your app's services once, then run many effects from an ordinary Promise-based framework — without rebuilding the layer on every request.</p>
+
+<p>Every lesson so far ran inside Effect. But real apps usually start at a boundary that isn't Effect: an HTTP handler, a queue callback, a framework hook. <code>ManagedRuntime</code> is the bridge. It builds a layer once, keeps the resulting services alive, and exposes runners that return Promises.</p>
+
+<h2>1. The problem it solves</h2>
+<div class="diagram">Naive:      each request → Effect.provide(program, AppLive) → rebuilds services every time
+
+ManagedRuntime.make(AppLive)
+            builds AppLive once, caches the context
+            every request → runtime.runPromise(program) → reuses it
+            runtime.dispose() → releases acquired resources</div>
+<p>Providing a layer per request would re-acquire pools, re-open connections, and re-run construction. A <code>ManagedRuntime</code> hoists that build to process scope and owns its lifetime — the Lesson 10 idea, but driven from outside Effect.</p>
+
+<h2>2. One requirement: no missing dependencies</h2>
+<pre><code class="language-typescript">ManagedRuntime.make&lt;R, ER&gt;(
+  layer: Layer.Layer&lt;R, ER, never&gt;,
+  options?: { readonly memoMap?: Layer.MemoMap }
+): ManagedRuntime&lt;R, ER&gt;</code></pre>
+<p>Look at the second type parameter of the layer argument: it must be <code>never</code>. The runtime has no place to get dependencies from later, so you must fully wire the graph <em>before</em> handing it over. This is Lesson 1's rule enforced by a signature — <code>AppLive</code> must already be a closed layer:</p>
+<pre><code class="language-typescript">// Layer&lt;TodoRepo, never, never&gt;  ✅ already wired
+ManagedRuntime.make(TodoRepo.layer)
+
+// Layer&lt;TodoRepo, never, Config&gt; ❌ compiler rejects the Config requirement
+ManagedRuntime.make(TodoRepo.layerWithoutDependencies)</code></pre>
+
+<h2>3. Creating the runtime</h2>
+<pre><code class="language-typescript">// A shared memo map, so memoization is consistent across runtime builds.
+export const appMemoMap = Layer.makeMemoMapUnsafe()
+
+export const runtime = ManagedRuntime.make(TodoRepo.layer, {
+  memoMap: appMemoMap
+})</code></pre>
+<p>The layer is built <em>lazily</em> on the first run, then the context is cached. The <code>memoMap</code> option is the Lesson 3 machinery: pass one if several layer builds (or other runtimes) should share service instances rather than each construct their own.</p>
+
+<h2>4. Running effects from framework code</h2>
+<p>The runtime exposes runners shaped like the ones you already know, but bound to its services. Use <code>runPromise</code> at a Promise boundary:</p>
+<pre><code class="language-typescript">import { Hono } from "hono"
+
+export const app = new Hono()
+
+app.get("/todos", async (context) => {
+  const todos = await runtime.runPromise(
+    TodoRepo.use((repo) =&gt; repo.getAll)
+  )
+  return context.json(todos)
+})</code></pre>
+<table>
+<tr><th>Runner</th><th>Returns</th><th>Use for</th></tr>
+<tr><td><code>runPromise</code></td><td><code>Promise&lt;A&gt;</code></td><td>async boundaries — most framework handlers</td></tr>
+<tr><td><code>runPromiseExit</code></td><td><code>Promise&lt;Exit&lt;A, E&gt;&gt;</code></td><td>async, but you want the failure value, not a throw</td></tr>
+<tr><td><code>runSync</code></td><td><code>A</code></td><td>truly synchronous edges</td></tr>
+<tr><td><code>runCallback</code></td><td>interruptor function</td><td>callback-only APIs</td></tr>
+<tr><td><code>runFork</code></td><td><code>Fiber</code></td><td>owned background work you still observe</td></tr>
+</table>
+<p>The same bridge works for Express, Fastify, Koa, and workers. Your domain logic stays in services and layers; only the handler touches the runtime.</p>
+<p class="muted">One caveat on <code>runFork</code>: the runtime owns the fiber's lifetime until <code>dispose</code>, but forking is not ignoring — retain the fiber or install an exit observer, so failures are still seen. Detached descendants need their own ownership.</p>
+
+<h2>5. Disposal is the whole point</h2>
+<p>A runtime owns a scope. Until you dispose it, resources acquired by the layer stay open — which is what you want for a long-running server. At shutdown, release them:</p>
+<pre><code class="language-typescript">const shutdown = () =&gt; {
+  void runtime.dispose()          // returns a Promise&lt;void&gt;
+}
+
+process.once("SIGINT", shutdown)
+process.once("SIGTERM", shutdown)</code></pre>
+<ul>
+<li><code>dispose()</code> — Promise; run all finalizers, close the scope.</li>
+<li><code>disposeEffect</code> — the same as an <code>Effect</code>, for use inside effect code (<code>Effect.ensuring(runtime.disposeEffect)</code>).</li>
+<li><code>Symbol.asyncDispose</code> — supports <code>await using runtime = ...</code>.</li>
+</ul>
+<div class="callout"><strong>Gotchas worth knowing:</strong> a runtime cannot be reused after disposal, and a <em>failed</em> layer build is cached too — later runs return the same failure without rebuilding. For a transient failure, retry inside the layer (Lesson 9) or dispose and create a new runtime.</div>
+
+<h2>6. Where this sits in the series</h2>
+<ul>
+<li><strong>Lesson 1:</strong> the <code>In = never</code> requirement of <code>make</code> is just "no leaked dependencies", enforced at the edge.</li>
+<li><strong>Lesson 3:</strong> the optional <code>memoMap</code> is where cross-runtime sharing is decided.</li>
+<li><strong>Lesson 10:</strong> the runtime is a long-lived owner of the layer's scope; <code>dispose</code> is how you close it from outside Effect.</li>
+<li><strong>Lesson 12:</strong> tests still build layers directly; the runtime is for the production edge.</li>
+</ul>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. <code>ManagedRuntime.make(layer)</code> requires the layer's requirements to be…</p>
+  <button class="opt">fully provided, so nothing is missing</button>
+  <button class="opt">left open for callers to supply</button>
+  <button class="opt">a scope the runtime can close</button>
+  <button class="opt">exported so other runtimes can share</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. A <code>ManagedRuntime</code> builds its layer…</p>
+  <button class="opt">eagerly, the moment make() gets called</button>
+  <button class="opt">again before every single effect run</button>
+  <button class="opt">lazily, on the first effect run</button>
+  <button class="opt">only after the runtime is disposed</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>runtime.dispose()</code> is what…</p>
+  <button class="opt">releases the layer's acquired resources</button>
+  <button class="opt">rebuilds the layer from scratch</button>
+  <button class="opt">runs the layer's finalizers twice</button>
+  <button class="opt">caches the context for reuse</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. Across many HTTP requests, one <code>ManagedRuntime</code>…</p>
+  <button class="opt">rebuilds the layer per each request</button>
+  <button class="opt">shares a single built service context</button>
+  <button class="opt">creates a fresh runtime every time</button>
+  <button class="opt">disposes itself after each single request</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/04_integration/10_managed-runtime.ts"><code>10_managed-runtime.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>TodoRepo</code> + Hono handler above is its shape, including the memo map and the shutdown handler. The module reference is the <code>ManagedRuntime</code> docs in the Effect API. Signatures verified against <code>ManagedRuntime.d.ts</code> at effect@4.2.1 (<code>make</code>, <code>runPromise</code>, <code>runCallback</code>, <code>dispose</code>, <code>disposeEffect</code>, <code>Symbol.asyncDispose</code>).</p>
+
+<div class="callout">That closes the layer toolkit: define services, wire the graph, share and scope them, choose and key them at runtime, recover from failures, test them with mocks, and now bridge the whole thing to the outside world. Missed a question? Tell me the number and your pick. A natural next step would be <code>ManagedRuntime</code> + <code>LayerMap</code> together (per-tenant pools reached from HTTP handlers), or <code>Layer.forkMemoMap</code> for deliberate isolation.</div>
+
+<footer>Lesson 14 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 10 — Service lifecycle: scopes, Layer.build, and Layer.launch · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 10</p>
+<h1>Service lifecycle: scopes, Layer.build, and Layer.launch</h1>
+<p class="muted">Goal: answer one question precisely — when a layer acquires a resource, <em>who closes it, and when?</em></p>
+
+<p>Layer 9 covered <em>construction failing</em>. This lesson covers the mirror image: construction <strong>succeeding</strong> and acquiring something real — a pool, a connection, a file handle, a server socket. Every acquired resource needs a release, and in Effect the thing that owns releases is a <strong>Scope</strong>.</p>
+
+<h2>1. A service that acquires something</h2>
+<p>Inside <code>make</code>, you have the full <code>Effect</code> toolkit. The idiomatic way to acquire-and-release is <code>Effect.acquireRelease</code>; <code>Effect.addFinalizer</code> registers a plain cleanup step.</p>
+<pre><code class="language-typescript">class Pool extends Context.Service&lt;Pool, {
+  readonly take: () =&gt; Effect.Effect&lt;string&gt;
+}&gt;()("Pool", {
+  make: Effect.gen(function* () {
+    const conn = yield* Effect.acquireRelease(
+      Effect.sync(() =&gt; openConnection()),      // acquire
+      (c) =&gt; Effect.sync(() =&gt; c.close()),      // release
+    )
+    yield* Effect.addFinalizer(() =&gt; Effect.log("pool shutting down"))
+    return { take: Effect.fn("Pool.take")(() =&gt; Effect.succeed(conn.id)) }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+// Pool.layer : Layer&lt;Pool, never, never&gt;
+//                            ▲
+//        note: no Scope in the requirements — the layer owns its scope</code></pre>
+<p>That last comment is the subtle part. <code>Layer.effect</code>'s signature excludes <code>Scope</code> from the requirements:</p>
+<pre><code class="language-typescript">Layer.effect&lt;I, S&gt;(service, make: Effect&lt;S, E, R&gt;): Layer&lt;I, E, Exclude&lt;R, Scope.Scope&gt;&gt;
+//                                                        ▲
+//                          Scope is absorbed by the layer, not leaked to callers</code></pre>
+<p>The layer takes responsibility for the resource's lifetime. Your program never sees a <code>Scope</code> requirement for it — but something still has to close that scope eventually.</p>
+
+<h2>2. Scopes: the release ledger</h2>
+<div class="diagram">  acquire ──► add to scope ──► … use it … ──► scope closes
+                                                    │
+                                        finalizers run in reverse order
+                                        (last acquired, first released)</div>
+<p>A scope is a list of finalizers with a lifetime. Open it, register resources, and when it closes, everything registered unwinds. "When does my resource get released?" therefore reduces to "<em>when does my scope close?</em>" — and that depends entirely on how the layer was built.</p>
+
+<h2>3. Three ways to build a layer, three lifetimes</h2>
+
+<h3>a. <code>Effect.provide</code> — the program's lifetime</h3>
+<pre><code class="language-typescript">const runnable = Effect.provide(program, MainLive)
+
+// resource released when `runnable` completes
+// (success, failure, or interruption)</code></pre>
+<p>For an ordinary app this is all you need. The layer's scope is tied to the run, so finalizers fire as the program ends. This is why you rarely thought about scopes in Lessons 1–8.</p>
+
+<h3>b. <code>Effect.scoped(Layer.build(...))</code> — an explicit block</h3>
+<pre><code class="language-typescript">const usePool = Effect.gen(function* () {
+  const context = yield* Layer.build(Pool.layer)
+  const pool = Context.get(context, Pool)
+  return yield* pool.take()
+})
+
+// release happens exactly at the end of this scoped block
+const result = yield* Effect.scoped(usePool)</code></pre>
+<p><code>Layer.build(layer)</code> returns an effect requiring a <code>Scope</code>:</p>
+<pre><code class="language-typescript">Layer.build(self): Effect&lt;Context.Context&lt;ROut&gt;, E, RIn | Scope.Scope&gt;</code></pre>
+<p>Wrap it in <code>Effect.scoped</code> and the scope it needs is opened and closed around the block. Use this when you want a resource alive for a <em>bounded</em> stretch — a migration script, a test, a batch job — and released the moment you're done.</p>
+
+<h3>c. <code>Layer.launch</code> — until interrupted</h3>
+<pre><code class="language-typescript">Layer.launch(self): Effect&lt;never, E, RIn&gt;
+
+// defined essentially as:
+Effect.scoped(Effect.andThen(Layer.build(self), Effect.never))</code></pre>
+<p><code>launch</code> builds the layer and then runs <code>Effect.never</code> — it deliberately never completes on its own. It exists for the "my whole application <em>is</em> a layer" case: an HTTP server, a worker loop, a daemon. The layer's scope stays open for as long as the fiber runs, so interrupting the fiber is what triggers cleanup.</p>
+
+<h2>4. The server pattern</h2>
+<pre><code class="language-typescript">class HttpServer extends Context.Service&lt;HttpServer, {
+  readonly port: number
+}&gt;()("HttpServer", {
+  make: Effect.gen(function* () {
+    const listener = yield* Effect.acquireRelease(
+      Effect.sync(() =&gt; bindPort(3000)),
+      (l) =&gt; Effect.sync(() =&gt; l.close()),
+    )
+    return { port: listener.port }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+const program = Effect.gen(function* () {
+  const fiber = yield* Effect.forkChild(Layer.launch(HttpServer.layer))
+  yield* Deferred.await(started)     // wait until the server is up
+  yield* Fiber.interrupt(fiber)      // interrupt ⇒ scope closes ⇒ listener.close()
+})</code></pre>
+<p>In production you would hand the fiber to your runtime instead of interrupting it yourself — <code>Effect.runFork(Layer.launch(AppLive))</code> — and shutdown signals interrupt it. Either way the mechanic is identical: <strong>interrupt the fiber → scope closes → finalizers run</strong>.</p>
+<div class="callout"><strong>Trap:</strong> <code>Effect.runPromise(Layer.launch(AppLive))</code> never resolves. If your process "hangs", check whether you launched a server layer and awaited it — fork it, or use <code>runFork</code>.</div>
+
+<h2>5. How this meets memoization (Lesson 3)</h2>
+<p>Resources obey the same sharing rules as services: a layer is built <em>once</em> per <code>MemoMap</code>, so its acquisition and its finalizer happen once too. Build the same scoped layer twice in independent roots and you get two pools — each with its own release. If you were counting on a single shared connection pool, that identity is what guarantees it, and <code>Layer.fresh</code> deliberately breaks it.</p>
+
+<h2>6. Decision table</h2>
+<table>
+<tr><th>Lifetime you want</th><th>Build it with</th></tr>
+<tr><td>As long as the program runs</td><td><code>Effect.provide(program, layer)</code></td></tr>
+<tr><td>For one bounded block, then release</td><td><code>Effect.scoped(Layer.build(layer))</code></td></tr>
+<tr><td>Until interrupted (servers, daemons)</td><td><code>Layer.launch(layer)</code>, forked</td></tr>
+<tr><td>Just the built services, no release control</td><td><code>Layer.build</code> inside <code>Effect.scoped</code></td></tr>
+</table>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. <code>Layer.launch(layer)</code> builds the layer and then…</p>
+  <button class="opt">Keeps it alive until interrupted</button>
+  <button class="opt">Releases it immediately after building</button>
+  <button class="opt">Rebuilds it on every request</button>
+  <button class="opt">Returns the built context directly</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. Resources acquired in a scoped service <code>make</code> are released when…</p>
+  <button class="opt">The service method returns values</button>
+  <button class="opt">The program starts running effects</button>
+  <button class="opt">The next layer gets provided</button>
+  <button class="opt">The enclosing scope finally closes</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">3. <code>Layer.build(layer)</code> returns an effect that requires…</p>
+  <button class="opt">The services it will produce</button>
+  <button class="opt">A scope to manage release</button>
+  <button class="opt">A memo map from outside</button>
+  <button class="opt">Nothing, since it is complete</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. Interrupting the fiber running <code>Layer.launch</code> causes…</p>
+  <button class="opt">The layer to build again</button>
+  <button class="opt">Defects to replace typed errors</button>
+  <button class="opt">Layer finalizers running, then stopping</button>
+  <button class="opt">Services to stay open forever</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Read the <a href="https://effect.website/docs/v4/requirements-management/layers.md#converting-a-layer-to-an-effect">Effect docs — Converting a Layer to an Effect</a>, then the <a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">lifecycle example under Defining Services</a>. Both are short and map directly onto sections 3 and 4 above. Source for the exact signatures: <code>packages/effect/src/Layer.ts</code> at effect@4.2.1 (<code>build</code>, <code>launch</code>).</p>
+
+<div class="callout">This is the last core piece I'd call essential: you can now read a layer, wire it, reason about sharing, handle its failures, and control its lifetime. Ask me anything about scopes or launch — or if a quiz question tripped you, tell me the number and your pick. Possible follow-ons: <code>Layer.suspend</code> / <code>Layer.unwrap</code> (choosing layers at runtime), or testing with mock layers from Lesson 9's tags.</div>
+
+<footer>Lesson 10 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

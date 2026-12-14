@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 15 — Who owns the process? · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 15</p>
+<h1>Who owns the process?</h1>
+<p class="muted">Goal: choose the right boundary for a layer-built app — <code>NodeRuntime.runMain</code>, <code>Layer.launch</code>, or <code>ManagedRuntime</code> — and match the runtime's lifetime to the host that pays for it.</p>
+
+<p>Lesson 14 introduced <code>ManagedRuntime</code> as the bridge to non-Effect code. But there are three ways an Effect app can meet the outside world, and picking the wrong one is the difference between a layer that builds once and one that rebuilds on every request. The deciding question is a single one: <strong>who calls <code>dispose</code>?</strong></p>
+
+<h2>1. One question, three answers</h2>
+<div class="diagram">Effect owns the process          the host owns the process
+─────────────────────────        ──────────────────────────
+NodeRuntime.runMain(program)     ManagedRuntime.make(AppLive)
+  installs SIGINT / SIGTERM        you install the shutdown hook
+  shutdown is automatic            you call runtime.dispose()
+
+Layer.launch(AppLive)
+  the whole app IS a layer
+  (handed to runMain, so
+   shutdown is automatic)</div>
+<table>
+<tr><th>Shape</th><th>Who owns the lifecycle</th><th>Shutdown looks like</th></tr>
+<tr><td><code>NodeRuntime.runMain(program)</code></td><td>Effect</td><td>Automatic — <code>SIGINT</code>/<code>SIGTERM</code> interrupt running fibers</td></tr>
+<tr><td><code>NodeRuntime.runMain(Layer.launch(AppLive))</code></td><td>Effect</td><td>Automatic — interrupting closes the scope and runs finalizers</td></tr>
+<tr><td><code>ManagedRuntime.make(AppLive)</code></td><td>Your host</td><td>Manual — you call <code>runtime.dispose()</code></td></tr>
+</table>
+<p>The first two are what <code>runMain</code> is for: the library's own examples run a worker and an HTTP server this way, and the runtime installs the signal handlers for you. The third is Lesson 14's bridge, and it deliberately does <em>not</em> — because the host, not Effect, decides when the process stops.</p>
+<pre><code class="language-typescript">import { NodeRuntime } from "@effect/platform-node"
+
+// The whole application, expressed as layers.
+const main = Layer.launch(AppLive)
+
+// runMain installs SIGINT / SIGTERM and interrupts running fibers
+// for a graceful shutdown.
+NodeRuntime.runMain(main)</code></pre>
+<p>Note the shape: even here, <code>Layer.launch</code> is wrapped by <code>runMain</code>. <code>Layer.launch</code> turns a layer into a long-running <code>Effect</code> (Lesson 10); <code>runMain</code> is what actually owns the process. They compose rather than compete.</p>
+
+<h2>2. Same runtime, three hosts</h2>
+<p>Once you pick <code>ManagedRuntime</code>, one more decision remains: <em>how long should the runtime live?</em> It always owns the layer's scope (Lesson 10), so its lifetime is the lifetime of every resource the layer acquired. Measure that lifetime in the host's own units:</p>
+<table>
+<tr><th>Host</th><th>Runtime lifetime</th><th>When to dispose</th></tr>
+<tr><td>Long-lived server (Hono, Express)</td><td>One runtime at module scope</td><td>On the shutdown signal</td></tr>
+<tr><td>Serverless (AWS Lambda)</td><td>A warm, module-scope runtime</td><td>Not per invocation — only on teardown</td></tr>
+<tr><td>Edge (Cloudflare Workers)</td><td>Per request, when bindings are request-scoped</td><td>In <code>finally</code>, after the response</td></tr>
+</table>
+<p>The rule is the same in all three: <strong>resources must not outlive the thing that gave them meaning.</strong> A database pool wants the server's lifetime; a request-bound binding, an auth token, or a cancellation signal must not leak into a warm global runtime and be served to the next caller. The neediest resource in the layer sets the runtime's lifetime.</p>
+
+<h2>3. Disposal is ordered, not instant</h2>
+<p>Lesson 14 said "call <code>dispose</code> at shutdown". What actually happens is a sequence, and the order matters:</p>
+<div class="diagram">runtime.dispose()
+  1. interrupt the fibers the runtime started
+  2. wait for their finalizers      ← in-flight request cleanup
+                                       can still use layer services
+  3. release the layer's resources  ← pools, clients, handles close</div>
+<ul>
+<li>Disposal runs <strong>uninterruptibly</strong>; step 3 only happens after step 2.</li>
+<li>An overlapping <code>dispose()</code> made while one is in progress <strong>waits</strong> for it to finish; interrupting that waiting call only stops the wait, never the disposal.</li>
+<li>Fibers started by the runtime, their children, and the runtime's own finalizers <strong>do not wait</strong> — waiting there would deadlock.</li>
+</ul>
+<p>That is why shutdown is usually two steps in a real host: stop accepting new requests, then <code>await runtime.dispose()</code>. New work is refused, work already in flight drains with its services still available, and only then do the resources close.</p>
+
+<h2>4. Errors at the boundary</h2>
+<p>The boundary is also where typed failures become HTTP statuses. Handle them <em>inside</em> the effect pipeline, before <code>runPromise</code> — otherwise the framework sees an untyped rejection and turns a known 404 into a 500:</p>
+<pre><code class="language-typescript">app.get("/todos/:id", async (context) => {
+  const todo = await runtime.runPromise(
+    // Handle the typed failure *inside* the effect…
+    TodoRepo.use((repo) =&gt; repo.getById(id)).pipe(
+      Effect.catchTag("TodoNotFound", () =&gt; Effect.succeed(null))
+    )
+  )
+
+  // …so the handler only maps a value to a status code.
+  return todo === null
+    ? context.json({ message: "Todo not found" }, 404)
+    : context.json(todo)
+})</code></pre>
+<p>This is Lesson 9's <code>catchTag</code> at the outermost edge. The principle: <strong>translate errors where the types are known, not where they are not.</strong> By the time a value crosses into the framework, its error channel should already be <code>never</code>.</p>
+
+<h2>5. Typed helpers for the boundary</h2>
+<p>When you wrap a runtime inside a framework adapter or a dependency-injection layer, two type helpers and a guard save you from re-deriving types by hand:</p>
+<pre><code class="language-typescript">type Services = ManagedRuntime.Services&lt;typeof runtime&gt; // the R the runtime provides
+type Error = ManagedRuntime.Error&lt;typeof runtime&gt;       // the ER from layer construction
+
+ManagedRuntime.isManagedRuntime(value) // narrows unknown → ManagedRuntime</code></pre>
+<div class="callout"><strong>Guard gotcha:</strong> a <em>disposed</em> runtime still carries the marker, so <code>isManagedRuntime</code> tells you a value <em>is</em> a runtime — not that it is still usable. Pair it with your own lifecycle flag if that distinction matters.</div>
+
+<h2>6. Where this sits in the series</h2>
+<ul>
+<li><strong>Lesson 10:</strong> <code>Layer.launch</code> is the "Effect is the app" shape; this lesson places it inside <code>runMain</code> and contrasts it with the manual runtime.</li>
+<li><strong>Lesson 14:</strong> the runtime's API; here we ask how long it should live and who disposes it.</li>
+<li><strong>Lesson 9:</strong> boundary error handling is <code>catchTag</code> applied at the very edge.</li>
+<li><strong>Lesson 3:</strong> the memo map still decides whether two runtimes share service instances.</li>
+</ul>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. Unlike <code>NodeRuntime.runMain</code>, a <code>ManagedRuntime</code>'s shutdown is…</p>
+  <button class="opt">installed automatically by the runtime itself</button>
+  <button class="opt">handled fully by the operating system</button>
+  <button class="opt">wired by you, the host program</button>
+  <button class="opt">never needed in long-lived server apps</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. On a long-lived server, the runtime belongs…</p>
+  <button class="opt">inside every single request handler</button>
+  <button class="opt">once, inside each worker fiber</button>
+  <button class="opt">after the server shuts down</button>
+  <button class="opt">once, at the module scope</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>dispose()</code> releases layer resources only after it…</p>
+  <button class="opt">interrupts fibers and waits for finalizers</button>
+  <button class="opt">rebuilds the underlying service context again</button>
+  <button class="opt">returns immediately without waiting at all</button>
+  <button class="opt">forks a background fiber for cleanup</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. To turn a typed failure into the right status, you…</p>
+  <button class="opt">let runPromise reject with the error</button>
+  <button class="opt">handle it inside, with catchTag first</button>
+  <button class="opt">catch an unknown exception outside Effect</button>
+  <button class="opt">throw plain errors at the caller</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Read the library's own examples, all linked from <code>node_modules/effect/AGENTS.md</code>: <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/06_running/10_run-main.ts"><code>10_run-main.ts</code></a> (<code>NodeRuntime.runMain</code> and signal handling), <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/06_running/20_layer-launch.ts"><code>20_layer-launch.ts</code></a> (<code>Layer.launch</code> as the entry point), and <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/04_integration/10_managed-runtime.ts"><code>10_managed-runtime.ts</code></a> (the <code>ManagedRuntime</code> + Hono bridge from Lesson 14). Signatures and disposal semantics verified against <code>ManagedRuntime.d.ts</code> at effect@4.2.1 (<code>runMain</code> wrappers, <code>dispose</code>/<code>disposeEffect</code> ordering, <code>Services</code>/<code>Error</code>, <code>isManagedRuntime</code>). The host-lifetime table follows from the rule that a runtime owns its layer's scope — see <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers (v4)</a>.</p>
+
+<div class="callout">Good stopping point for the layer series: define → wire → share → scope → choose → fail → test → key → bridge → <em>own</em>. Missed a question? Tell me the number and your pick. A natural next step would be <a href="0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a> — <code>ManagedRuntime</code> + <code>LayerMap</code> together in one HTTP handler, which also closes out the series.</div>
+
+<footer>Lesson 15 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

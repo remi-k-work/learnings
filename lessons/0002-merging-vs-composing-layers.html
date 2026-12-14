@@ -61,7 +61,7 @@ const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
   <button class="opt">Only the left output</button>
   <button class="opt">Only the right output</button>
   <button class="opt">Union of both outputs</button>
-  <button class="opt">Intersection of outputs</button>
+  <button class="opt">Intersection of both outputs</button>
   <div class="feedback"></div>
 </div>
 
@@ -76,10 +76,10 @@ const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
 
 <div class="quiz" data-answer="3">
   <p class="q">3. <code>Layer.provideMerge(inner, outer)</code> requires…</p>
-  <button class="opt">Inner's requirements only</button>
+  <button class="opt">Inner layer's requirements only</button>
   <button class="opt">Union of both requirements</button>
-  <button class="opt">Intersection of requirements</button>
-  <button class="opt">Outer's requirements only</button>
+  <button class="opt">Intersection of both requirements</button>
+  <button class="opt">Outer layer's requirements only</button>
   <div class="feedback"></div>
 </div>
 
@@ -88,7 +88,7 @@ const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
   <button class="opt">Hiding dependencies from all consumers</button>
   <button class="opt">Downstream code needs both services</button>
   <button class="opt">Making layers build more quickly</button>
-  <button class="opt">Removing errors from construction</button>
+  <button class="opt">Removing every error from construction</button>
   <div class="feedback"></div>
 </div>
 

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 9 — When layers fail: construction errors and recovery · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 9</p>
+<h1>When layers fail: construction errors and recovery</h1>
+<p class="muted">Goal: understand the middle type in <code>Layer&lt;Out, Error, In&gt;</code> — what can fail during construction, how that error surfaces, and the four ways to react to it.</p>
+
+<p>Every lesson so far quietly used <code>never</code> for the error channel. That was a lie of convenience: real layers fail. A database layer can't reach the host, a config layer can't read an env var, a server layer can't bind a port. This lesson makes the error channel real.</p>
+
+<h2>1. The third type parameter you've been ignoring</h2>
+<pre><code class="language-typescript">Layer&lt;Out, Error, In&gt;
+            ▲
+            construction can fail with this type</code></pre>
+<div class="diagram">Layer&lt;Database, never, Config&gt;        builds, can't fail
+Layer&lt;Database, DatabaseError, Config&gt;  builds, may fail
+
+        "gives Database, needs Config"
+        + "unless construction fails with DatabaseError"</div>
+<p>The error is about <em>building</em> the service, not about what the service does later. An <code>Effect</code> returned by <code>database.query(...)</code> has its own error type; that is a separate concern. Here we only care about failures while the layer is being assembled.</p>
+
+<h2>2. A layer that can actually fail</h2>
+<p>With <code>Context.Service</code>, construction lives in <code>make</code>. Once <code>make</code> is an effect that can fail, the static layer picks that up:</p>
+<pre><code class="language-typescript">class DatabaseConfigError extends Data.TaggedError("DatabaseConfigError")&lt;{
+  readonly message: string
+}&gt;() {}
+
+class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) =&gt; Effect.Effect&lt;string&gt;
+}&gt;()("Database", {
+  make: Effect.gen(function* () {
+    const config = yield* Config
+    const { connection } = yield* config.getConfig
+    if (connection === "") {
+      return yield* Effect.fail(new DatabaseConfigError({ message: "no connection string" }))
+    }
+    return {
+      query: Effect.fn("Database.query")((sql: string) =&gt; Effect.succeed(`result from ${connection}`))
+    }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+// Database.layer : Layer&lt;Database, DatabaseConfigError, Config&gt;
+//                                    ▲
+//                        failure surfaces HERE in the type</code></pre>
+<p>Nothing special was added to make this work — <code>Layer.effect(this, this.make)</code> simply inherits whatever error <code>make</code> can produce. That is the whole point of the error channel: it travels with the layer.</p>
+
+<h2>3. What a failed layer does to your app</h2>
+<pre><code class="language-typescript">const program = Effect.gen(function* () {
+  const db = yield* Database
+  return yield* db.query("SELECT 1")
+})
+
+// program : Effect&lt;string, DatabaseConfigError, Database&gt;
+const runnable = Effect.provide(program, Database.layer)
+
+// runnable : Effect&lt;string, DatabaseConfigError, Config&gt;
+//                                  ▲
+//                providing the layer does NOT swallow its failure</code></pre>
+<p>If construction fails, the program never runs. There is no <code>Database</code> to hand to your code, so the effect fails with the construction error instead. The failure surfaces in the same channel as any other typed error from the program — which is exactly what lets you handle it uniformly.</p>
+
+<h2>4. Watch, don't recover: <code>tap</code> and <code>tapError</code></h2>
+<p>Before deciding whether to recover, you often just want to log. Both taps preserve the layer's signature — they cannot change output, requirements, or the error type.</p>
+<pre><code class="language-typescript">const observed = Database.layer.pipe(
+  Layer.tap(() =&gt; Console.log("database layer built")),
+  Layer.tapError((error) =&gt; Console.log(`database failed: ${error.message}`)),
+)</code></pre>
+<ul>
+<li><code>Layer.tap(f)</code> — runs <code>f</code> with the built services when construction <strong>succeeds</strong>.</li>
+<li><code>Layer.tapError(f)</code> — runs <code>f</code> with the typed error when construction <strong>fails</strong>, then re-fails with the original error. It observes; it does not rescue.</li>
+<li><code>Layer.tapCause(f)</code> — like <code>tapError</code> but receives the full <code>Cause</code>, so it also sees defects and interruption.</li>
+</ul>
+<div class="callout"><strong>Mnemonic:</strong> a tap is a peephole. You look through it; you don't change the pipe.</div>
+
+<h2>5. Recover: the three catch functions</h2>
+<p>All three take a callback that returns a <em>fallback layer</em>. The fallback builds instead of the failed layer, so the result type includes both the original output and the fallback's output.</p>
+
+<h3><code>Layer.catch</code> — any typed error</h3>
+<pre><code class="language-typescript">const DatabaseWithFallback = Database.layer.pipe(
+  Layer.catch((error) =>
+    Layer.succeed(Database, {
+      query: Effect.fn("Database.query")(() =&gt; Effect.succeed(`memory: ${error.message}`))
+    })
+  )
+)
+// Layer&lt;Database, never, Config&gt;    error channel is now empty</code></pre>
+<p><code>catch</code> handles <em>every</em> typed error the same way. Use it when there is exactly one sensible fallback — for example, an in-memory database when the connection string is missing.</p>
+
+<h3><code>Layer.catchTag</code> — one specific error</h3>
+<pre><code class="language-typescript">const recovered = Database.layer.pipe(
+  Layer.catchTag("DatabaseConfigError", () =&gt; Database.memoryLayer)
+)
+// error type shrinks: DatabaseConfigError is removed,
+// anything else still fails through</code></pre>
+<p>This is the precise option. It recovers only the tagged error you name, and the resulting type <em>subtracts</em> that tag from the error channel. If the layer grows a second failure mode later, <code>catchTag</code> will correctly keep letting it through instead of silently swallowing it. That is a feature, not a bug.</p>
+
+<h3><code>Layer.catchCause</code> — typed errors, defects, interruption</h3>
+<pre><code class="language-typescript">const hardFallback = Database.layer.pipe(
+  Layer.catchCause(() =&gt; Layer.succeed(Database, Database.inMemory))
+)</code></pre>
+<p>Reach for <code>catchCause</code> only when the fallback should survive defects too, not just declared errors. It is the most powerful and the bluntest — it hides bugs that <code>catch</code> would have let crash. Prefer <code>catch</code> or <code>catchTag</code> unless you genuinely need the full cause.</p>
+<div class="callout"><strong>Note on cleanup:</strong> if the failed layer had already acquired resources, their finalizers run <em>before</em> the fallback layer is acquired. Recovery does not leak half-built services.</div>
+
+<h2>6. When failure should not be recoverable: <code>orDie</code></h2>
+<pre><code class="language-typescript">const AppLive = Database.layer.pipe(Layer.orDie)
+// Layer&lt;Database, never, Config&gt;</code></pre>
+<p><code>orDie</code> converts a construction failure into a defect — an unrecoverable crash — and erases the error from the type. Use it when there is no meaningful way to continue: a missing required env var in production usually should kill the process loudly rather than limp along on a fallback that hides the problem. The type no longer warns a caller, because you have decided callers cannot help.</p>
+
+<h2>7. A fourth option: retry inside construction</h2>
+<p>Recovery via <code>catch</code> swaps the layer. But sometimes the failure is transient and you just want to try again — that is an <code>Effect</code> concern, applied inside <code>make</code>:</p>
+<pre><code class="language-typescript">make: Effect.gen(function* () {
+  const connect = Effect.tryPromise(() =&gt; openConnection())
+  return yield* Effect.retry(connect, { times: 3 })
+})</code></pre>
+<p>Retry is orthogonal to the <code>Layer.*</code> recovery combinators: it decides whether construction fails at all, while <code>catch</code> decides what happens if it does. A resilient app often uses both — retry the flaky connect, then fall back if all attempts fail.</p>
+
+<h2>8. Decision table</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th></tr>
+<tr><td>Log a failure, keep it failing</td><td><code>tapError</code> / <code>tapCause</code></td></tr>
+<tr><td>Fall back on any typed error</td><td><code>catch</code></td></tr>
+<tr><td>Fall back on one tagged error only</td><td><code>catchTag</code></td></tr>
+<tr><td>Fall back even on defects</td><td><code>catchCause</code></td></tr>
+<tr><td>Treat failure as an unrecoverable crash</td><td><code>orDie</code></td></tr>
+<tr><td>Survive a transient failure</td><td>retry inside <code>make</code></td></tr>
+</table>
+
+<h2>9. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. In <code>Layer&lt;Out, Error, In&gt;</code>, the <code>Error</code> describes…</p>
+  <button class="opt">Failures while building the layer</button>
+  <button class="opt">Failures after the layer builds</button>
+  <button class="opt">Services needed by the layer</button>
+  <button class="opt">Resources released later by finalizers</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. <code>primaryLayer.pipe(Layer.catch(() =&gt; fallbackLayer))</code> recovers…</p>
+  <button class="opt">Only tagged configuration failures</button>
+  <button class="opt">Defects and interruption causes</button>
+  <button class="opt">Any typed construction failure</button>
+  <button class="opt">Runtime failures after building</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>Layer.catchTag("ConfigError", () =&gt; fallback)</code> handles…</p>
+  <button class="opt">That tag, keeping other errors</button>
+  <button class="opt">Every error, hiding all tags</button>
+  <button class="opt">No tagged errors, only successes</button>
+  <button class="opt">Defects that carry no tags</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. <code>Layer.orDie</code> converts construction errors into…</p>
+  <button class="opt">Typed failures callers can handle</button>
+  <button class="opt">Defects that stop the fiber</button>
+  <button class="opt">Fallback layers for recovery paths</button>
+  <button class="opt">Silent successes without any errors</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>10. Primary source</h2>
+<p>Read the <a href="https://effect.website/docs/v4/requirements-management/layers.md#error-handling">Effect docs — Error Handling in Layers</a>. The <code>catch</code> example there is the exact shape you just practiced. For the full combinator surface, the source is in <code>packages/effect/src/Layer.ts</code> at the pinned version (effect@4.2.1).</p>
+
+<div class="callout">Still shaky on any question? Tell me which number and what you picked — I'll walk the exact case, as in Lessons 7 and 8. And on the mission: this closes the "explain the error channel" gap; the natural next topic is <a href="https://effect.website/docs/v4/requirements-management/layers.md#converting-a-layer-to-an-effect"><code>Layer.launch</code></a> and scoped services — what happens to those finalizers when the app shuts down.</div>
+
+<footer>Lesson 9 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

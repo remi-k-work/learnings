@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 16 — Capstone: one handler, every idea · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 16 · Capstone</p>
+<h1>One handler, every idea</h1>
+<p class="muted">Goal: see the whole series converge — a non-Effect HTTP framework, a layer of services, and one pool per tenant — and know exactly who owns each piece.</p>
+
+<p>The last follow-up combines the two hardest lessons: <a href="0014-managed-runtime.html"><code>ManagedRuntime</code></a> (the bridge) and <a href="0013-keyed-resources-with-layermap.html"><code>LayerMap</code></a> (keyed resources). Nothing here is new. That is the point: once the pieces click, the combination is the <em>obvious</em> next sentence, not a new puzzle.</p>
+
+<h2>1. The shape</h2>
+<div class="diagram">GET /users   header: x-tenant-id: acme
+      │
+      ▼
+handler ── runtime.runPromise( listUsers.provide(PoolMap.get("acme")) )
+      │                                   │
+      │                    the tenant-agnostic program
+      ▼                                   │
+runtime context ──► PoolMap.layer ──► RcMap[ "acme" ] ──► DatabasePool#1
+                                       RcMap[ "globex" ] ──► DatabasePool#2
+      idle 1 minute  ──► entry released (finalizer runs)
+      runtime.dispose() ──► map closes, every pool closes</div>
+<p>Three lifetimes stack cleanly: the <strong>runtime</strong> lives for the process (Lesson 15), the <strong>map</strong> lives with the runtime, and each <strong>pool</strong> lives until its idle TTL (Lesson 13). The handler touches only the key.</p>
+
+<h2>2. The code</h2>
+<pre><code class="language-typescript">import { Context, Effect, Layer, LayerMap, ManagedRuntime } from "effect"
+import { Hono } from "hono"
+
+type UserRecord = { readonly id: number; readonly email: string }
+
+// --- One pool per tenant (Lesson 13) ---
+class DatabasePool extends Context.Service&lt;DatabasePool, {
+  readonly tenantId: string
+  readonly query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;UserRecord&gt;&gt;
+}&gt;()("app/DatabasePool") {
+  static readonly layer = (tenantId: string) =&gt;
+    Layer.effect(
+      DatabasePool,
+      Effect.acquireRelease(
+        Effect.sync(() =&gt;
+          DatabasePool.of({
+            tenantId,
+            query: Effect.fn("DatabasePool.query")((_sql: string) =&gt;
+              Effect.succeed([{ id: 1, email: `admin@${tenantId}.example.com` }])
+            )
+          })
+        ),
+        (pool) =&gt; Effect.logInfo(`Closing pool for ${pool.tenantId}`)
+      )
+    )
+}
+
+class PoolMap extends LayerMap.Service&lt;PoolMap&gt;()("app/PoolMap", {
+  lookup: (tenantId: string) =&gt; DatabasePool.layer(tenantId),
+  idleTimeToLive: "1 minute" // keep an idle pool this long
+}) {}
+
+// --- Tenant-agnostic program (Lessons 1–8) ---
+// No tenant anywhere: the LayerMap supplies the right pool.
+const listUsers = Effect.gen(function* () {
+  const pool = yield* DatabasePool
+  return yield* pool.query("SELECT id, email FROM users")
+})
+
+// --- The runtime provides the map (Lessons 14 + 15) ---
+export const runtime = ManagedRuntime.make(PoolMap.layer)
+
+// --- The handler supplies only the key, per request ---
+const app = new Hono()
+
+app.get("/users", async (context) =&gt; {
+  const tenantId = context.req.header("x-tenant-id") ?? "public"
+
+  const users = await runtime.runPromise(
+    listUsers.pipe(Effect.provide(PoolMap.get(tenantId)))
+  )
+
+  return context.json(users)
+})
+
+// --- Shutdown releases the map and every live pool (Lesson 15) ---
+process.on("SIGTERM", () =&gt; runtime.dispose())</code></pre>
+<p>Read the handler once more. There is no connection pooling, no tenant registry, no cache key logic — those are all in the layer. The imperative edge is four lines long, and everything under it is testable Effect code (Lesson 12).</p>
+
+<h2>3. Why the pool survives the request</h2>
+<p>This is the subtle part, and it follows straight from <code>LayerMap</code>'s implementation. <code>get(key)</code> returns a layer that <em>retains</em> an entry in a reference-counted map (<code>RcMap</code>). Providing it acquires a reference for the duration of the effect and releases it when the effect ends. What keeps the pool alive <em>between</em> requests is <code>idleTimeToLive</code>:</p>
+<div class="diagram">provide(PoolMap.get("acme"))   →  acquire (refcount +1)
+… request runs, uses the pool …
+request ends                   →  release (refcount -1)
+                                   │
+        idleTimeToLive = "1 minute"│  still alive — next request reuses it
+                                   ▼
+        idle beyond the TTL        →  finalizer runs, pool closes</div>
+<div class="callout"><strong>The knife-edge:</strong> with no <code>idleTimeToLive</code> (or a zero TTL), each request is the entry's only user, so the pool is released the moment the request ends — you would get a brand-new pool per request. The TTL is what turns "a pool" into "a pool that is reused across requests."</div>
+<p>Cancellation is safe for the same reason: interrupting a request releases its reference, it does not destroy an entry other requests may be using. Only a TTL expiry, an <code>invalidate(key)</code>, or a runtime <code>dispose()</code> closes a pool.</p>
+
+<h2>4. The memo map, one level deeper</h2>
+<p>Lessons <a href="0003-layer-memoization.html">3</a>, <a href="0013-keyed-resources-with-layermap.html">13</a>, and <a href="0014-managed-runtime.html">14</a> finally snap together here. When a <code>LayerMap</code> is built, it forks a <em>child</em> of whatever memo map is current — and the runtime's <code>memoMap</code> option is that current one:</p>
+<pre><code class="language-typescript">// Inside LayerMap, each key's layer is built with a child memo map:
+const memoMap = Layer.CurrentMemoMap.forkOrCreate(currentContext)
+// reuse anything the parent already built, isolate new allocations here
+RcMap.make({
+  lookup: (key) =&gt; Layer.buildWithMemoMap(lookup(key), memoMap, scope),
+  idleTimeToLive
+})</code></pre>
+<p>The consequence: a shared, expensive service (say a global metrics client) that the parent memo map already built is <strong>reused</strong> by every tenant's pool, while the per-tenant part is <strong>not</strong> shared. You get sharing where you want it and isolation where you need it, with no extra code — it falls out of the memo map Lesson 3 introduced.</p>
+
+<h2>5. When you actually want isolation</h2>
+<p>Sharing is the default. Two tools opt <em>out</em>, both built on the same memo map:</p>
+<pre><code class="language-typescript">// Force a brand-new instance even if one is already memoized (Lesson 3).
+const perRequest = Layer.fresh(Session.layer)
+
+// Or isolate a whole subtree: reuse parent-memoized layers,
+// rebuild everything else inside the child map (since 4.2.0).
+const child = Layer.forkMemoMapUnsafe(parent, { fresh: [Session.layer] })</code></pre>
+<p>Reach for <code>Layer.fresh</code> when a single service must be per-request (a session, a cancellation token) and <code>Layer.forkMemoMap</code> when a whole branch of the graph should not leak instances into the rest of the app.</p>
+
+<h2>6. The series in one screen</h2>
+<table>
+<tr><th>Stage</th><th>The one question it answers</th><th>Lessons</th></tr>
+<tr><td>Read</td><td>What does <code>Layer&lt;Out, Err, In&gt;</code> promise?</td><td>1</td></tr>
+<tr><td>Wire</td><td><code>merge</code>, <code>provide</code>, or <code>provideMerge</code>?</td><td>2 · 7 · 8</td></tr>
+<tr><td>Share</td><td>Do two consumers get the same instance?</td><td>3</td></tr>
+<tr><td>Define</td><td>How do I write a service the official way?</td><td>4</td></tr>
+<tr><td>Default</td><td>How do I make it configurable or swappable?</td><td>5</td></tr>
+<tr><td>Assemble</td><td>Where does the root layer actually live?</td><td>6</td></tr>
+<tr><td>Fail</td><td>What happens if construction throws?</td><td>9</td></tr>
+<tr><td>Scope</td><td>When is a resource acquired and released?</td><td>10</td></tr>
+<tr><td>Choose</td><td>Which layer, decided at runtime?</td><td>11</td></tr>
+<tr><td>Test</td><td>How do I swap a dependency in a test?</td><td>12</td></tr>
+<tr><td>Key</td><td>One resource per tenant, lazily?</td><td>13</td></tr>
+<tr><td>Bridge</td><td>How does a non-Effect framework run this?</td><td>14</td></tr>
+<tr><td>Own</td><td>Who disposes, and when?</td><td>15</td></tr>
+<tr><td>Combine</td><td>All of the above, in one handler</td><td>16</td></tr>
+</table>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. The handler reaches the right pool because it…</p>
+  <button class="opt">passes the tenant id as one argument</button>
+  <button class="opt">provides that tenant's keyed layer to it</button>
+  <button class="opt">builds a brand new pool each request</button>
+  <button class="opt">merges all of the tenant pools upfront</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. A tenant's pool survives the request because…</p>
+  <button class="opt">each request rebuilds and reuses the pool</button>
+  <button class="opt">the runtime disables all garbage collection entirely</button>
+  <button class="opt">the map's own scope outlives the request</button>
+  <button class="opt">it is stored in a module variable</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. To defeat sharing for one service, you reach for…</p>
+  <button class="opt">Layer.fresh, forcing a brand new instance</button>
+  <button class="opt">Layer.succeed, always skipping the construction entirely</button>
+  <button class="opt">Layer.merge, combining both of them together</button>
+  <button class="opt">Layer.provide, wiring every single dependency twice</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. A <code>LayerMap</code>'s per-key entries are built under…</p>
+  <button class="opt">a brand new memo map per key</button>
+  <button class="opt">no memo map, since keys isolate everything</button>
+  <button class="opt">the runtime's map discarded after each construction</button>
+  <button class="opt">a child forked from the current one</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Two examples from <code>node_modules/effect/AGENTS.md</code> cover this lesson end to end: <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/05_resources/30_layer-map.ts"><code>30_layer-map.ts</code></a> (the <code>DatabasePool</code> / <code>PoolMap</code> shape) and <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/04_integration/10_managed-runtime.ts"><code>10_managed-runtime.ts</code></a> (the <code>ManagedRuntime</code> + Hono handler). The section 3 and 4 claims were verified against <code>LayerMap.ts</code> at effect@4.2.1 — <code>get(key)</code> is <code>Layer.effectContext(RcMap.get(...))</code>, retention is governed by the map's <code>idleTimeToLive</code>, and construction uses <code>Layer.CurrentMemoMap.forkOrCreate</code>. <code>Layer.fresh</code> and <code>Layer.forkMemoMap</code>/<code>forkMemoMapUnsafe</code> (with the <code>fresh</code> option, since 4.2.0) are from <code>Layer.ts</code>. For the whole picture in one page, see the <a href="../reference/layers-quick-reference.html">Layers Quick Reference</a>.</p>
+
+<div class="callout">That is the arc: <em>read → wire → share → define → default → assemble → fail → scope → choose → test → key → bridge → own → combine</em>. The mind this builds is the mission's: predict a graph from its types without running it. Questions still open, or a piece that never quite clicked? Tell me the lesson number. And whenever you want to return — the <a href="../index.html">index</a> is the door.</div>
+
+<footer>Lesson 16 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

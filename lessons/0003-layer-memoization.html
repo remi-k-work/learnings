@@ -68,19 +68,19 @@ const ctx = yield* Layer.buildWithMemoMap(ALive, memoMap, scope)
 
 <div class="quiz" data-answer="1">
   <p class="q">2. Provided locally via <code>Effect.provide</code>, a layer…</p>
-  <button class="opt">Yes, always memoized globally</button>
+  <button class="opt">Yes, always fully memoized globally</button>
   <button class="opt">No, locals are never memoized</button>
-  <button class="opt">Only inside Effect.gen blocks</button>
-  <button class="opt">Only for Layer.succeed layers</button>
+  <button class="opt">Only when inside Effect.gen blocks</button>
+  <button class="opt">Only for those Layer.succeed layers</button>
   <div class="feedback"></div>
 </div>
 
 <div class="quiz" data-answer="3">
   <p class="q">3. <code>Layer.fresh(layer)</code> makes the layer…</p>
-  <button class="opt">Marks a layer as permanently shared</button>
+  <button class="opt">Marks a layer permanently shared</button>
   <button class="opt">Rebuilds layer on every access</button>
   <button class="opt">Shares the layer across programs</button>
-  <button class="opt">Forces a brand-new instance</button>
+  <button class="opt">Forces a brand-new layer instance</button>
   <div class="feedback"></div>
 </div>
 

@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 12 — Testing services with mock layers · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 12</p>
+<h1>Testing services with mock layers</h1>
+<p class="muted">Goal: use the module boundary you designed in Lesson 1 to swap real services for fakes — without touching the service's interface.</p>
+
+<p>This is where the whole series pays off. Because service methods require <em>nothing</em> (<code>Requirements = never</code>) and dependencies live only in layers, a test can replace a service or its dependencies at the layer boundary. No mocking framework, no monkey-patching — just a different layer.</p>
+
+<h2>1. The payoff of clean interfaces</h2>
+<p>Recall the failure mode from <a href="0001-reading-the-layer-type.html">Lesson 1</a>: if <code>Database.query</code> had been declared as <code>Effect&lt;Rows, E, Config | Logger&gt;</code>, every test would be forced to supply <code>Config</code> and <code>Logger</code> even when it doesn't care. With <code>never</code>, the dependency graph is a build-time concern, and tests choose how much of it to satisfy.</p>
+<div class="callout"><strong>The one rule that makes testing easy:</strong> methods require nothing; layers carry dependencies. You get to decide, per test, which layers are real and which are fake.</div>
+
+<h2>2. Three seams</h2>
+<table>
+<tr><th>Seam</th><th>How</th><th>Use when</th></tr>
+<tr><td>Real service, fake dependency</td><td><code>layerWithoutDependencies.pipe(Layer.provide(Dep.layerNoop({...})))</code></td><td>You want the service's real logic, isolated from I/O</td></tr>
+<tr><td>Fake service</td><td><code>Effect.provideService(Service, Service.of({...}))</code></td><td>You want to bypass the service entirely</td></tr>
+<tr><td>Partial mock</td><td><code>Layer.mock(Service, { oneMethod })</code></td><td>Only a few methods matter to this test</td></tr>
+</table>
+
+<h2>3. Seam A — a real layer with a fake dependency</h2>
+<p>This is the <a href="0004-defining-services-the-official-way.html">Lesson 4</a> pattern used for its intended purpose. Keep the service's real <code>make</code>, but feed it a test implementation of what it depends on:</p>
+<pre><code class="language-typescript">// Cache.layerWithoutDependencies : Layer&lt;Cache, never, FileSystem.FileSystem&gt;
+
+const FileSystemTest = FileSystem.layerNoop({
+  readFileString: () =&gt; Effect.succeed("File Content...")
+})
+
+const runnable = program.pipe(
+  Effect.provide(Cache.layerWithoutDependencies),
+  Effect.provide(FileSystemTest)
+)
+
+Effect.runPromise(runnable) // =&gt; "File Content..."</code></pre>
+<p>You exercised <code>Cache</code>'s real construction and logic; only the file system was faked. This is the highest-confidence test because it does not reimplement the service under test.</p>
+
+<h2>4. Seam B — replace the service itself</h2>
+<p>Sometimes the dependency isn't the point — you just want <code>Cache</code> to return a canned value. Build an implementation with <code>Service.of</code> and provide it directly:</p>
+<pre><code class="language-typescript">const cache = Cache.of({
+  lookup: () =&gt; Effect.succeed("Cache Content...")
+})
+
+const runnable = program.pipe(
+  Effect.provideService(Cache, cache)
+)</code></pre>
+<p><code>Effect.provideService</code> overrides one tag scoped to this effect (Lesson 5's rule: never globally). No layer, no construction — just a value in the context.</p>
+
+<h2>5. Seam C — <code>Layer.mock</code> for partial mocks</h2>
+<pre><code class="language-typescript">Layer.mock(Service, implementation): Layer&lt;Service&gt;</code></pre>
+<p><code>Layer.mock</code> builds a layer whose implementation you only <em>partially</em> fill in. Any method you omit still exists on the type, but if a test actually calls it, it fails with an <code>UnimplementedError</code> defect — pointing at exactly the method you didn't expect to need:</p>
+<pre><code class="language-typescript">const TodoRepoMocked = Layer.mock(TodoRepo, {
+  create: (title: string) =&gt; Effect.succeed({ id: 1, title })
+  // `list` omitted, so calling it dies with a defect:
+  // Unimplemented method "list"
+})</code></pre>
+<div class="callout"><strong>Why this is nicer than an empty object:</strong> a partial mock makes the test's <em>assumptions explicit</em>. If a refactor starts calling <code>list</code>, the test fails loudly at that call instead of silently returning <code>undefined</code>. It is a hypothesis about the code under test, and Effect checks it for you.</div>
+
+<h2>6. Running it with <code>@effect/vitest</code></h2>
+<p>The official test runner is <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/09_testing/10_effect-tests.ts"><code>@effect/vitest</code></a>. Use <code>it.effect</code> to write tests in generator style, and provide the layer per test:</p>
+<pre><code class="language-typescript">import { assert, describe, it } from "@effect/vitest"
+import { Effect } from "effect"
+
+describe("TodoRepo", () =&gt; {
+  it.effect("create then list", () =&gt;
+    Effect.gen(function* () {
+      const repo = yield* TodoRepo
+      yield* repo.create("Write docs")
+      assert.strictEqual((yield* repo.list).length, 1)
+    }).pipe(Effect.provide(TodoRepo.layerTest))
+  )
+})</code></pre>
+<p>When several tests should share one built layer, wrap them with <code>layer(...)</code>. It builds the layer <em>once</em> for the block and tears it down in <code>afterAll</code>:</p>
+<pre><code class="language-typescript">layer(TodoRepo.layerTest)("TodoRepo", (it) =&gt; {
+  it.effect("starts empty", () =&gt; Effect.gen(function* () {
+    const repo = yield* TodoRepo
+    assert.strictEqual((yield* repo.list).length, 0)
+  }))
+
+  it.effect("sees state from the previous test", () =&gt; Effect.gen(function* () {
+    const repo = yield* TodoRepo
+    // The layer (and its Ref) was built once, so "Write docs" is still there.
+    assert.strictEqual((yield* repo.list).length, 1)
+  }))
+})</code></pre>
+
+<h2>7. The sharing gotcha (Lessons 3 and 10, revisited)</h2>
+<p>That second test asserting <code>length === 1</code> is not a typo — it is the lesson. A layer is built <em>once per <code>MemoMap</code></em>, so anything it allocates (a <code>Ref</code>, a counter, a connection) is shared across every test in the block. Two options:</p>
+<ul>
+<li><strong>Embrace it</strong> when the tests are a sequence over shared state.</li>
+<li><strong>Isolate</strong> with per-test <code>Effect.provide(layer)</code> (fresh build each time) or wrap the layer in <code>Layer.fresh</code> / re-create it in the test body.</li>
+</ul>
+<p>This is the same identity rule that makes one connection pool shared in production — it just becomes visible when tests assert on allocated state.</p>
+
+<h2>8. A worked example: a test-only Ref service</h2>
+<p>The cleanest way to inspect state is to give the test layer a store the tests can also read. Define a tiny test-only service holding a <code>Ref</code>, and use <code>provideMerge</code> so both the repo and the ref stay visible (Lesson 2):</p>
+<pre><code class="language-typescript">export class TodoRepoTestRef extends Context.Service&lt;
+  TodoRepoTestRef,
+  Ref.Ref&lt;Array&lt;Todo&gt;&gt;
+&gt;()("app/TodoRepoTestRef") {
+  static readonly layer = Layer.effect(TodoRepoTestRef, Ref.make(Array.empty()))
+}
+
+class TodoRepo extends Context.Service&lt;TodoRepo, {
+  create(title: string): Effect.Effect&lt;Todo&gt;
+  readonly list: Effect.Effect&lt;ReadonlyArray&lt;Todo&gt;&gt;
+}&gt;("app/TodoRepo") {
+  static readonly layerTest = Layer.effect(
+    TodoRepo,
+    Effect.gen(function* () {
+      const store = yield* TodoRepoTestRef
+
+      const create = Effect.fn("TodoRepo.create")(function* (title: string) {
+        const todos = yield* Ref.get(store)
+        const todo = { id: todos.length + 1, title }
+        yield* Ref.set(store, [...todos, todo])
+        return todo
+      })
+
+      return TodoRepo.of({ create, list: Ref.get(store) })
+    })
+  ).pipe(
+    // provideMerge keeps TodoRepoTestRef visible to tests, not just TodoRepo
+    Layer.provideMerge(TodoRepoTestRef.layer)
+  )
+}</code></pre>
+<p>Now a test can assert on the repo's public behaviour <em>and</em> peek at the underlying data via <code>yield* TodoRepoTestRef</code>. A production <code>layer</code> would provide a real store instead — the interface never changes.</p>
+
+<h2>9. Decision table</h2>
+<table>
+<tr><th>Test goal</th><th>Approach</th></tr>
+<tr><td>Exercise real logic, fake I/O</td><td><code>layerWithoutDependencies</code> + a <code>layerNoop</code> dependency</td></tr>
+<tr><td>Bypass a service, return canned values</td><td><code>Effect.provideService(Service, Service.of({...}))</code></td></tr>
+<tr><td>Implement only the methods a test needs</td><td><code>Layer.mock(Service, { ... })</code></td></tr>
+<tr><td>Share one built layer across a test block</td><td><code>layer(TestLayer)("name", (it) =&gt; { ... })</code></td></tr>
+<tr><td>Isolate state between tests</td><td>Provide the layer per test, or <code>Layer.fresh</code></td></tr>
+</table>
+
+<h2>10. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. A service whose methods require no other services is easier to test because…</p>
+  <button class="opt">mocks need to supply fewer services</button>
+  <button class="opt">dependencies remain printed in the signatures</button>
+  <button class="opt">layers are always provided by hand</button>
+  <button class="opt">requirements are checked only at runtime</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. <code>Layer.mock(Service, { create })</code> provides…</p>
+  <button class="opt">a complete implementation ignoring your omissions</button>
+  <button class="opt">a real service with mocked dependencies</button>
+  <button class="opt">partial implementation, errors for the rest</button>
+  <button class="opt">a live layer needing production services</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. Reusing the real layer with one fake dependency means…</p>
+  <button class="opt">merging live and test layers together</button>
+  <button class="opt">wrapping the whole program inside Layer.fresh</button>
+  <button class="opt">launching the layer and then interrupting</button>
+  <button class="opt">providing layerWithoutDependencies with a substituted dependency</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. A layer shared with <code>@effect/vitest</code>'s <code>layer(...)</code> helper is built…</p>
+  <button class="opt">freshly before every single individual test</button>
+  <button class="opt">only after the last assertion runs</button>
+  <button class="opt">once for the whole test block</button>
+  <button class="opt">lazily, on the first method call</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>11. Primary source</h2>
+<p>Read both library guides linked from <code>node_modules/effect/AGENTS.md</code>: <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/09_testing/20_layer-tests.ts"><code>20_layer-tests.ts</code></a> (the <code>TodoRepoTestRef</code> example — including the shared-layer assertion) and <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/09_testing/10_effect-tests.ts"><code>10_effect-tests.ts</code></a> (<code>it.effect</code>, <code>it.effect.each</code>, <code>TestClock</code>). Then see <a href="https://effect.website/docs/v4/requirements-management/layers.md#injecting-test-dependencies">Managing Layers — Injecting Test Dependencies</a> and <a href="https://effect.website/docs/v4/requirements-management/layers.md#mocking-the-service-directly">Mocking the Service Directly</a>. <code>Layer.mock</code> verified against <code>packages/effect/src/Layer.ts</code> at effect@4.2.1.</p>
+<div class="callout"><strong>Note:</strong> <code>@effect/vitest</code> is a separate package; <code>Layer.mock</code> and <code>Effect.provideService</code> work with any runner (vitest, node:test, bun:test) if you'd rather not add it. Missed a question? Tell me the number and your pick and I'll trace it.</div>
+
+<footer>Lesson 12 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 13 — Keyed resources with LayerMap · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 13</p>
+<h1>Keyed resources with <code>LayerMap</code></h1>
+<p class="muted">Goal: build N copies of a scoped service — one per tenant, user, or region — on demand, cached, and released when idle.</p>
+
+<p>Lesson 10 gave a service a lifetime; Lesson 11 chose <em>which</em> layer to build. The remaining shape is a <em>family</em>: one database pool per tenant, one client per region. You can't enumerate them at startup, you don't want to build them all, and when a tenant goes quiet its pool should close. <code>LayerMap</code> is exactly that.</p>
+
+<h2>1. A service built per key</h2>
+<p>Start with a factory: a plain function that turns a key into a layer. The resource is acquired and released with <code>Effect.acquireRelease</code>, so each per-key pool has a real lifetime (Lesson 10):</p>
+<pre><code class="language-typescript">type UserRecord = { readonly id: number; readonly email: string }
+
+let nextConnectionId = 0
+
+class DatabasePool extends Context.Service&lt;DatabasePool, {
+  readonly tenantId: string
+  readonly connectionId: number
+  readonly query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;UserRecord&gt;&gt;
+}&gt;()("app/DatabasePool") {
+  // A factory: one pool per tenant.
+  static readonly layer = (tenantId: string) =&gt;
+    Layer.effect(
+      DatabasePool,
+      Effect.acquireRelease(
+        Effect.sync(() =&gt; {
+          const connectionId = ++nextConnectionId
+          return DatabasePool.of({
+            tenantId,
+            connectionId,
+            query: Effect.fn("DatabasePool.query")((_sql: string) =&gt;
+              Effect.succeed([{ id: 1, email: `admin@${tenantId}.example.com` }])
+            )
+          })
+        }),
+        (pool) =&gt; Effect.logInfo(`Closing tenant pool ${pool.tenantId}#${pool.connectionId}`)
+      )
+    )
+}</code></pre>
+<p>On its own this is just a function. Something has to call it with the right key, remember the result per key, and eventually release entries.</p>
+
+<h2>2. <code>LayerMap.Service</code></h2>
+<p>Extend <code>LayerMap.Service</code> once, give it a <code>lookup</code> telling it how to build an entry for a key, and an <code>idleTimeToLive</code> for when to let an unused entry go:</p>
+<pre><code class="language-typescript">class PoolMap extends LayerMap.Service&lt;PoolMap&gt;()("app/PoolMap", {
+  // How to build a layer for a key.
+  lookup: (tenantId: string) =&gt; DatabasePool.layer(tenantId),
+
+  // An unused pool is released after this long.
+  idleTimeToLive: "1 minute"
+}) {}</code></pre>
+<div class="diagram">LayerMap&lt;K, I, E&gt;
+  K = key type (here: tenant id)
+  I = services each entry provides (here: DatabasePool)
+  E = error while building an entry
+
+PoolMap.get(key)   : Layer&lt;DatabasePool, never, PoolMap&gt;   one key's layer
+PoolMap.layer      : Layer&lt;PoolMap&gt;                          the map itself
+PoolMap.invalidate : Effect&lt;void, never, PoolMap&gt;            force a rebuild</div>
+<p>Note what <code>lookup</code> returns: a <code>Layer</code>, not a service. That is the hook — the map builds it lazily, per key, and caches the resulting context.</p>
+
+<h2>3. Using a key</h2>
+<p><code>get(key)</code> hands back an ordinary layer. Write your inner program against <code>DatabasePool</code> with no idea that pooling is keyed, then provide the pool for the key you want:</p>
+<pre><code class="language-typescript">const queryUsersForCurrentTenant = Effect.gen(function* () {
+  // No tenant knowledge here — the LayerMap supplies the right pool.
+  const pool = yield* DatabasePool
+  return yield* pool.query("SELECT id, email FROM users")
+})
+
+export const program = Effect.gen(function* () {
+  yield* queryUsersForCurrentTenant.pipe(
+    // First call for "acme" builds the pool; later calls reuse it.
+    Effect.provide(PoolMap.get("acme"))
+  )
+
+  // Force "acme" to rebuild on its next access.
+  yield* PoolMap.invalidate("acme")
+}).pipe(
+  // Provide the map itself to the whole program.
+  Effect.provide(PoolMap.layer)
+)</code></pre>
+<p>Because <code>get(key)</code> is a normal <code>Layer&lt;DatabasePool, never, PoolMap&gt;</code>, it composes with everything from Lessons 1–2: you can <code>merge</code> two keyed layers, or nest a <code>provide</code> inside. The keyed-ness lives entirely at the edge.</p>
+
+<h2>4. Caching, idle TTL, invalidation</h2>
+<table>
+<tr><th>Behaviour</th><th>Mechanism</th></tr>
+<tr><td>Build once per key, reuse after</td><td>First <code>get(key)</code> runs <code>lookup(key)</code>; the context is cached</td></tr>
+<tr><td>Release an unused entry automatically</td><td><code>idleTimeToLive</code> — after the TTL passes with no use, the entry is released (its finalizers run)</td></tr>
+<tr><td>Force the next access to rebuild</td><td><code>invalidate(key)</code></td></tr>
+<tr><td>Read a key's <code>Context</code> directly</td><td><code>contextEffect(key)</code> → <code>Effect&lt;Context&lt;I&gt;, E, Scope | Self&gt;</code></td></tr>
+<tr><td>Check only if already cached</td><td><code>contextEffectOption(key)</code> → no build for a missing key</td></tr>
+</table>
+
+<h2>5. Fixed set vs dynamic set</h2>
+<p>The <code>lookup</code> form above is for keys you only learn at runtime. If you already know the full set, a record of layers is simpler, and can be preloaded at startup:</p>
+<pre><code class="language-typescript">class PoolMap extends LayerMap.Service&lt;PoolMap&gt;()("app/PoolMap", {
+  layers: {
+    acme: DatabasePool.layer("acme"),
+    globex: DatabasePool.layer("globex")
+  },
+  idleTimeToLive: "1 minute"
+}) {}</code></pre>
+<p>With <code>layers</code>, the key type is exactly <code>keyof layers</code> — the compiler rejects <code>get("initech")</code>. Use <code>lookup</code> when keys are open-ended (a tenant id from a request), <code>layers</code> when they are a closed set you want checked.</p>
+
+<h2>6. How it connects</h2>
+<ul>
+<li><strong>Memoization (Lesson 3):</strong> a <code>LayerMap</code> is effectively a <em>dictionary of memoized layers</em>, one entry per key, backed by a reference-counted map (<code>RcMap</code>). Sharing happens per key.</li>
+<li><strong>Lifecycle (Lesson 10):</strong> entries are scoped. They are released on TTL expiry, on <code>invalidate</code>, or when the map's scope closes — never leaked.</li>
+<li><strong>Choice (Lesson 11):</strong> <code>get(key)</code> is the per-request, data-driven sibling of <code>Layer.unwrap</code>'s one-time branch.</li>
+</ul>
+<div class="callout"><strong>Stability note:</strong> <code>LayerMap</code> is marked <code>@stability unstable</code> in effect@4.2.1 — its surface may change between releases, unlike <code>Layer</code> itself. Use it when you need keyed resource families, but expect some API churn.</div>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. <code>LayerMap.Service</code>'s <code>lookup</code> option returns…</p>
+  <button class="opt">a layer built for that key</button>
+  <button class="opt">a context shared by all keys</button>
+  <button class="opt">a promise resolving to the service</button>
+  <button class="opt">an effect that never ever completes</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. <code>PoolMap.get("acme")</code> returns…</p>
+  <button class="opt">all pools merged into a single</button>
+  <button class="opt">the acme pool, built if needed</button>
+  <button class="opt">a plain value, not a layer</button>
+  <button class="opt">a scope that must be closed</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. An idle pool in a <code>LayerMap</code> is released…</p>
+  <button class="opt">as soon as it gets used</button>
+  <button class="opt">only when the entire process exits</button>
+  <button class="opt">after its configured idleTimeToLive has passed</button>
+  <button class="opt">never, since the pools stay forever</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. <code>PoolMap.invalidate("acme")</code> causes the next access…</p>
+  <button class="opt">to return a cached stale value</button>
+  <button class="opt">to throw an UnimplementedError at once</button>
+  <button class="opt">to leak the pool permanently forever</button>
+  <button class="opt">to rebuild that key from lookup</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/05_resources/30_layer-map.ts"><code>30_layer-map.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>DatabasePool</code> / <code>PoolMap</code> above is its shape. The module reference (types, options, helpers) is <a href="https://effect.website/docs/v4/requirements-management/layers.md">Layers (v4)</a> plus the <code>LayerMap</code> module docs. Signatures verified against <code>LayerMap.d.ts</code> at effect@4.2.1 (<code>Service</code>, <code>get</code>, <code>invalidate</code>, <code>contextEffectOption</code>).</p>
+
+<div class="callout">Missed a quiz question? Tell me the number and your pick and I'll trace it. Next: <a href="0014-managed-runtime.html">wiring a layer-built app into non-Effect code with <code>ManagedRuntime</code></a> — where all of this meets an HTTP framework.</div>
+
+<footer>Lesson 13 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

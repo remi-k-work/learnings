@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 11 — Choosing layers at runtime: Layer.suspend and Layer.unwrap · Effect Services &amp; Layers</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 11</p>
+<h1>Choosing layers at runtime: <code>Layer.suspend</code> and <code>Layer.unwrap</code></h1>
+<p class="muted">Goal: build the same dependency graph, but postpone <em>which</em> concrete layer gets used until the program actually runs.</p>
+
+<p>Everything so far built the graph statically: at the point you write <code>MainLive</code>, you already know which concrete layers it names. But sometimes you can't know until runtime — a feature flag, an env var, or a service that answers "use the in-memory store" only once it has been asked. Two constructors cover that gap.</p>
+
+<h2>1. The problem</h2>
+<div class="diagram">Static graph    MainLive = Layer.merge(Db.layer, Cache.layer)
+                "which layers" is decided in the source code
+
+Runtime choice  Layer.suspend(factory)  — decide while building
+                Layer.unwrap(effect)    — decide with an Effect</div>
+<p>Both produce an ordinary <code>Layer&lt;Out, Error, In&gt;</code>. Neither changes how the rest of your graph wires them in — they are still inputs to <code>merge</code> / <code>provide</code>. The only new thing is <em>when</em> the concrete layer is chosen.</p>
+
+<h2>2. <code>Layer.suspend</code> — defer the value</h2>
+<pre><code class="language-typescript">Layer.suspend(evaluate: () =&gt; Layer&lt;A, E, R&gt;): Layer&lt;A, E, R&gt;</code></pre>
+<p>You hand it a factory; the factory is not called until the layer is first built, and its result is memoized with normal sharing semantics (Lesson 3). The official source example picks a layer from a plain boolean:</p>
+<pre><code class="language-typescript">const useProd = true
+
+const ConfigLive = Layer.suspend(() =&gt;
+  useProd
+    ? Layer.succeed(Config, "https://api.example.com")
+    : Layer.succeed(Config, "http://localhost:3000")
+)
+
+// Layer&lt;Config, never, never&gt;
+Effect.runSync(Effect.provide(Config, ConfigLive)) // => "https://api.example.com"</code></pre>
+<p>Note what <em>didn't</em> happen: the ternary is not evaluated at module load. That is the whole point of <code>suspend</code> — it is a <strong>lazy value</strong>, not a lazy effect. Wait until build time to call <code>evaluate()</code>, keep the same type, memoize the result.</p>
+<div class="callout"><strong>When to reach for it:</strong> the choice is already expressible as plain TypeScript (a boolean, an env var read synchronously), or you are fighting a real module-evaluation / import-cycle hazard where naming the layer eagerly would run code too early. If the choice itself needs an Effect, you want <code>unwrap</code> instead.</div>
+
+<h2>3. <code>Layer.unwrap</code> — choose with an Effect</h2>
+<pre><code class="language-typescript">Layer.unwrap(self: Effect&lt;Layer&lt;A, E1, R1&gt;, E, R&gt;): Layer&lt;A, E | E1, R1 | Exclude&lt;R, Scope.Scope&gt;&gt;</code></pre>
+<p>You hand it an <em>effect that produces a layer</em>. While building, that effect runs, returns a layer, and the returned layer is built. The types compose honestly:</p>
+<div class="diagram">Layer.unwrap( Effect&lt;Layer&lt;A, E1, R1&gt;, E, R&gt; )
+                     │            │   │
+   output ◄──────────┴────────────┘   │
+   error  = E | E1   ◄─────────────────┤  outer effect's error ∪ inner layer's error
+   in     = R1 | Exclude&lt;R, Scope&gt;   ◄──┘  inner needs ∪ what the effect needs</div>
+<p>Two consequences worth internalizing:</p>
+<ul>
+<li><strong>The effect can fail.</strong> If reading config can fail, that error joins the layer's construction error — exactly the channel from <a href="0009-when-layers-fail.html">Lesson 9</a>.</li>
+<li><strong>The effect can depend on services.</strong> Reading <code>Config</code> needs <code>ConfigProvider</code>, but that is one of the free default services (Lesson 5), so it contributes no requirement. A default service is why the example below stays <code>never → never</code>.</li>
+</ul>
+
+<h2>4. The official pattern</h2>
+<p>This is copied in shape from the library's own guide (<code>ai-docs/src/01_effect/03_services/20_layer-unwrap.ts</code>): a service exposes two concrete layers, then a third <code>layer</code> that picks between them from config.</p>
+<pre><code class="language-typescript">class MessageStore extends Context.Service&lt;MessageStore, {
+  append(message: string): Effect.Effect&lt;void&gt;
+  readonly all: Effect.Effect&lt;ReadonlyArray&lt;string&gt;&gt;
+}&gt;()("myapp/MessageStore") {
+  static readonly layerInMemory = Layer.effect(MessageStore, /* ... */)
+  static readonly layerRemote = (url: URL) =&gt; Layer.effect(MessageStore, /* ... */)
+
+  static readonly layer = Layer.unwrap(
+    Effect.gen(function* () {
+      const useInMemory = yield* Config.Boolean("MESSAGE_STORE_IN_MEMORY").pipe(
+        Config.withDefault(false)
+      )
+
+      if (useInMemory) {
+        return MessageStore.layerInMemory
+      }
+
+      const remoteUrl = yield* Config.URL("MESSAGE_STORE_URL")
+      return MessageStore.layerRemote(remoteUrl)
+    })
+  )
+}
+
+// MessageStore.layer : Layer&lt;MessageStore, ConfigError, never&gt;</code></pre>
+<p>Callers see one layer, <code>MessageStore.layer</code>, and never learn that two implementations exist. The branch is invisible to the wiring — <code>merge</code>, <code>provide</code>, and <code>provideMerge</code> treat it like any other layer. This is the clean-interface principle from <a href="0001-reading-the-layer-type.html">Lesson 1</a> applied to <em>which</em> implementation, not just <em>how</em> it is built.</p>
+
+<h2>5. <code>suspend</code> vs <code>unwrap</code></h2>
+<table>
+<tr><th>You want to…</th><th>Use</th></tr>
+<tr><td>Decide with a plain value (flag, sync env read)</td><td><code>Layer.suspend(() =&gt; ...)</code></td></tr>
+<tr><td>Decide with an Effect (read <code>Config</code>, ask a service)</td><td><code>Layer.unwrap(effect)</code></td></tr>
+<tr><td>Defer evaluation to avoid a module-init or import cycle</td><td><code>Layer.suspend</code></td></tr>
+<tr><td>Let the choice itself fail on bad config</td><td><code>Layer.unwrap</code> (the error lands in the layer type)</td></tr>
+</table>
+<p class="muted">Rule of thumb: <code>suspend</code> defers a <em>value</em>; <code>unwrap</code> performs an <em>effect</em>. If you find yourself wanting to <code>yield*</code> inside <code>suspend</code>, that is the signal to switch to <code>unwrap</code>.</p>
+
+<h2>6. How it interacts with the rest</h2>
+<ul>
+<li><strong>Sharing (Lesson 3):</strong> the chosen layer is built once per <code>MemoMap</code>, like any other. Two independent roots may still pick different branches, and each gets its own instance.</li>
+<li><strong>Lifetime (Lesson 10):</strong> the effect inside <code>unwrap</code> runs during construction, inside the layer's own scope — hence the <code>Exclude&lt;R, Scope.Scope&gt;</code> in its type. Resources the chosen layer acquires are still released with the scope, not during the choice.</li>
+<li><strong>Failures (Lesson 9):</strong> with <code>unwrap</code>, config errors surface at construction, so <code>Layer.catch</code> / <code>orDie</code> apply to them just like any other construction failure.</li>
+</ul>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Layer.suspend(() =&gt; layer)</code> evaluates its callback…</p>
+  <button class="opt">each time the app starts</button>
+  <button class="opt">before any user code runs</button>
+  <button class="opt">only on the first build</button>
+  <button class="opt">once for every single use</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. <code>Layer.unwrap(effectOfLayer)</code> is used when…</p>
+  <button class="opt">the chosen layer needs config</button>
+  <button class="opt">the layer must never fail</button>
+  <button class="opt">two services need merging first</button>
+  <button class="opt">finalizers must run before building</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">3. The dependency type of <code>Layer.unwrap</code> includes…</p>
+  <button class="opt">no requirements at all ever</button>
+  <button class="opt">the outer effect's own requirements</button>
+  <button class="opt">only the inner selected layer's</button>
+  <button class="opt">exactly one scope requirement only</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. A construction error inside <code>Layer.unwrap</code>'s effect surfaces…</p>
+  <button class="opt">only when a method gets called</button>
+  <button class="opt">never, it becomes a plain defect</button>
+  <button class="opt">never, since config simply cannot fail</button>
+  <button class="opt">in the layer's construction error channel</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/03_services/20_layer-unwrap.ts"><code>20_layer-unwrap.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>MessageStore</code> above is its shape. Then skim <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers (v4)</a> for how these layers slot into <code>merge</code> / <code>provide</code>. Signatures verified against <code>packages/effect/src/Layer.ts</code> at effect@4.2.1 (<code>suspend</code>, <code>unwrap</code>).</p>
+
+<div class="callout">Missed a quiz question? Tell me the number and your pick and I'll trace the exact case, as in Lessons 7 and 8. Next up is the other natural follow-on: <a href="0012-testing-with-mock-layers.html">testing services with mock layers</a> — where the "methods require nothing" rule from Lesson 1 finally pays off.</div>
+
+<footer>Lesson 11 of the Effect Services &amp; Layers series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = 'Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = 'Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>
