@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 30 — Bracketing without a scope · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 30 · Resource Management</p>
+<h1>Bracketing without a scope</h1>
+<p class="muted">Goal: use <code>acquireUseRelease</code> when a resource's whole life fits inside one callback — and know the three ways its release differs from <code>acquireRelease</code>'s.</p>
+
+<p><a href="0029-scope-in-the-type.html">Lesson 29</a> paid the scope debt with <code>Effect.scoped</code>. But a scope is machinery: an object, a registry, a closing exit. When the resource is used once and dropped, that machinery is noise. <code>Effect.acquireUseRelease</code> is the bracket with the scope removed.</p>
+
+<h2>1. The shape</h2>
+<pre><code class="language-typescript">Effect.acquireUseRelease(acquire, use, release)</code></pre>
+<div class="diagram">  acquire ──► use(value) ──► release(value, exit of use)
+     │            │                     │
+ uninterruptible  interruptible     always runs
+                                      (uninterruptible)</div>
+<p>It is the smallest complete lifetime: the resource is born, used, and released inside a single effect, and nothing outside can see it. That last property is the point — and the limitation.</p>
+
+<h2>2. No <code>Scope</code>, but a wider error channel</h2>
+<pre><code class="language-typescript">Effect.acquireUseRelease&lt;Resource, E, R, A, E2, R2, E3, R3&gt;(
+  acquire: Effect&lt;Resource, E, R&gt;,
+  use: (resource: Resource) =&gt; Effect&lt;A, E2, R2&gt;,
+  release: (resource: Resource, exit: Exit&lt;A, E2&gt;) =&gt; Effect&lt;void, E3, R3&gt;
+): Effect&lt;A, E | E2 | E3, R | R2 | R3&gt;</code></pre>
+<p>Compare with <code>acquireRelease</code>: <code>Scope</code> is gone, and <code>E3</code> appeared. Two deliberate trades.</p>
+<ul>
+<li><strong>No scope</strong> because the callback <em>is</em> the lifetime. There is nothing left to decide, so there is nothing to require.</li>
+<li><strong>Release may fail</strong> because the alternative is worse. With a scope, a failing finalizer has no natural destination, so <code>acquireRelease</code> forbids it. Here the release happens synchronously before the effect returns, so its failure can legitimately become the effect's failure — and the type says so instead of hiding it.</li>
+</ul>
+
+<h2>3. The release sees the <em>use</em> exit</h2>
+<p>This is the detail that makes the combinator a transaction tool. The <code>exit</code> passed to <code>release</code> is the exit of the <strong>use</strong> step — <code>Exit&lt;A, E2&gt;</code> — not the exit of the whole program and not the acquire's.</p>
+<pre><code class="language-typescript">const writeAtomically = (path: string, data: string) =&gt;
+  Effect.acquireUseRelease(
+    makeTempFile(),                                  // acquire
+    (temp) =&gt; writeAndRename(temp, path, data),      // use
+    (temp, exit) =&gt;
+      Exit.isFailure(exit)
+        ? removeFile(temp)                           // roll back
+        : Effect.void                                // the rename committed
+  )</code></pre>
+<p>Commit on success, roll back on failure, with no <code>onExit</code> bolted on afterwards and no mutable flag to remember what happened. The bracket knows, because <code>use</code> is the thing it just watched.</p>
+
+<h2>4. When use fails <em>and</em> the release fails</h2>
+<p>Both failures survive. Verified with tagged errors:</p>
+<pre><code class="language-typescript">// use:     Effect.fail(new UseFailed())
+// release: Effect.fail(new ReleaseFailed())
+
+Cause([Fail(UseFailed), Fail(ReleaseFailed)])</code></pre>
+<p>Neither replaces the other; the causes are combined into one <code>Cause</code>. That matters for diagnosis: a connection that failed <em>and</em> then failed to close is a different incident from either alone, and the runtime does not make you choose which story to keep.</p>
+<p>The same holds when the use succeeds and the release fails — the effect becomes a failure:</p>
+<pre><code class="language-typescript">// use: Effect.succeed("ok") ; release: Effect.fail(new ReleaseFailed())
+
+Cause([Fail(ReleaseFailed)])</code></pre>
+<p>If that is not what you want, handle the release's error inside the release — <code>Effect.catchTag("ReleaseFailed", (e) =&gt; Effect.logWarning(...))</code> — which also drops <code>E3</code> from the signature. The choice is yours to make explicitly; that is the whole reason <code>E3</code> is in the type.</p>
+
+<h2>5. Interruptibility: acquire and release are protected, use is not</h2>
+<p>The implementation is shaped like this:</p>
+<pre><code class="language-typescript">uninterruptibleMask((restore) =&gt;
+  acquire.pipe(
+    Effect.flatMap((resource) =&gt;
+      restore(use(resource)).pipe(           // ← use is interruptible
+        Effect.onExit((exit) =&gt; release(resource, exit))
+      )
+    )
+  )
+)</code></pre>
+<p>So interruption can stop the <em>use</em> step — that is desirable, it is how a timeout cancels work — but the release still runs, and the fiber's interruption completes only after the release finishes. Acquisition is uninterruptible for the same reason as in <code>acquireRelease</code>: a half-acquired resource cannot be released.</p>
+<p>If the fiber is interrupted <em>during acquisition</em>, the use never starts and the release never runs, because there is no resource yet. Same rule as <a href="0029-scope-in-the-type.html">Lesson 29</a> §4.</p>
+
+<h2>6. Choosing between the two brackets</h2>
+<table>
+<tr><th></th><th><code>acquireUseRelease</code></th><th><code>acquireRelease</code> + <code>Effect.scoped</code></th></tr>
+<tr><td><code>Scope</code> in <code>R</code></td><td>never</td><td>appears, then is eliminated</td></tr>
+<tr><td>Lifetime</td><td>the callback</td><td>the scoped block</td></tr>
+<tr><td>Value can escape?</td><td>no — released at return</td><td>no — but it can be used across many steps first</td></tr>
+<tr><td>Release may fail?</td><td>yes (<code>E3</code> joins <code>E</code>)</td><td>no (<code>never</code>)</td></tr>
+<tr><td>Release receives</td><td>the <em>use</em> exit</td><td>the <em>scope</em> exit</td></tr>
+<tr><td>Reach for it when</td><td>one operation owns the whole borrow</td><td>several steps, or the resource is passed to another function</td></tr>
+</table>
+<p>A rule of thumb: if you would write <code>try { ... } finally { close() }</code> around exactly one call, reach for <code>acquireUseRelease</code>. If you would keep the handle open across a function boundary, you need a scope.</p>
+<div class="callout"><strong>One more difference, easy to miss.</strong> <code>acquireUseRelease</code> releases as soon as <code>use</code> settles, even if the surrounding program continues. That is exactly what you want for a one-shot operation and exactly wrong for a connection you intend to reuse — the resource is gone before the next step.</div>
+
+<h2>7. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · when does release run?</span>Inside a long <code>Effect.gen</code>, you <code>yield*</code> an <code>acquireUseRelease</code> and then do ten more steps. Relative to the ten steps, when did the release run?</summary>
+<div class="answer">
+<p>Immediately after the <code>use</code> callback settled — before the <code>yield*</code> returned, and therefore before the first of the ten steps.</p>
+<p>This is the sharpest way to see the difference from a scoped block: with <code>Effect.scoped</code>, everything inside the block is still inside the lifetime. With <code>acquireUseRelease</code>, the lifetime ended the moment the callback did.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the swallowed close error</span>You change the release to <code>Effect.catchAll(() =&gt; Effect.void)</code>. What happens to the type — and what is now invisible?</summary>
+<div class="answer">
+<p><code>E3</code> collapses to <code>never</code>, so the signature stops advertising a close failure. What becomes invisible is not just the error value: a failed close now looks identical to a clean close, and a successful use is reported as a success even though the resource may still be open.</p>
+<p>Swallowing is sometimes right — a close failure on an already-broken connection is usually noise. The lesson is that it must be a decision with a log, not a default. Compare <code>acquireRelease</code>, where the type forces this decision on you.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · both fail</span>The use fails with <code>UseFailed</code> and the release fails with <code>ReleaseFailed</code>. What does <code>Effect.exit</code> report — one error, or two?</summary>
+<div class="answer">
+<p>One <code>Cause</code> containing both failures: <code>Cause([Fail(UseFailed), Fail(ReleaseFailed)])</code>. The effect is a single failure, but its cause preserves both events.</p>
+<p>This is the <a href="0017-the-two-channels.html">Lesson 17</a> channel behaving correctly: <code>E</code> is one union, and the <code>Cause</code> is where multiplicity lives. If you catch the error and only destructure the first failure, you are choosing to lose the second.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · returning the handle</span>Your <code>use</code> callback returns the resource itself, and the caller uses it afterwards. What is wrong?</summary>
+<div class="answer">
+<p>The release already ran. <code>acquireUseRelease</code> releases when <code>use</code> settles, and returning the value counts as settling — so the caller receives a closed handle. It is the <a href="0029-scope-in-the-type.html">Lesson 29</a> escape trap with a different combinator.</p>
+<p>If the caller genuinely needs the resource, the callback must be the caller's work. Either move the caller's work into <code>use</code>, or switch to <code>acquireRelease</code> with a scope that outlives both.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · interrupt during the use</span>The use step is a slow query. The fiber is interrupted halfway. Does the release run — and how long does the interruption take to complete?</summary>
+<div class="answer">
+<p>The release runs, receiving an exit whose cause is the interrupt. The fiber's interruption does not complete until the release finishes, because the release executes in the uninterruptible region of the mask.</p>
+<p>That ordering is what makes a bracket trustworthy at shutdown: the interrupt you sent does not "win" while a half-open transaction is being rolled back. The cost is that a release which hangs will hang the shutdown — which is why release work should be bounded.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>acquireUseRelease</code> is preferred when…</p>
+  <button class="opt">the resource must outlive the calling function</button>
+  <button class="opt">one single callback owns the entire borrow</button>
+  <button class="opt">the release is known to never fail</button>
+  <button class="opt">several different fibers share the same handle</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. The <code>exit</code> passed to release describes…</p>
+  <button class="opt">the acquisition attempt's own final outcome</button>
+  <button class="opt">the whole program's own final completion</button>
+  <button class="opt">the scope's closing event later on</button>
+  <button class="opt">the use step that just finished</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. A failing release after a successful use…</p>
+  <button class="opt">turns the whole effect into a failure</button>
+  <button class="opt">is silently discarded by the whole runtime</button>
+  <button class="opt">only runs if the use also failed</button>
+  <button class="opt">automatically retries the use step once more</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. Interruption during acquisition means the release…</p>
+  <button class="opt">runs with an interrupted exit value</button>
+  <button class="opt">runs twice to be completely sure</button>
+  <button class="opt">never runs, because nothing was acquired</button>
+  <button class="opt">runs before the acquisition is cancelled</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>The introduction page's <a href="https://effect.website/docs/v4/resource-management/introduction.md">acquireUseRelease section</a> is the canonical walkthrough. The exact generics are in <code>node_modules/effect/src/Effect.ts</code> (@14406), and the implementation — the source of the interruptibility and cause-combining claims above — is <code>acquireUseRelease</code> in <code>src/internal/effect.ts</code>.</p>
+<p>Next: <a href="0031-finalizers-with-an-exit.html">Lesson 31</a> handles cleanup when there is no acquired value to attach it to.</p>
+
+<div class="callout">The three brackets — <code>ensuring</code>, <code>acquireRelease</code>, <code>acquireUseRelease</code> — cover most real code. If the choice between them is still a coin flip, describe the resource and its intended lifetime, and we will pick one together. The <a href="../index.html">index</a> has the map.</div>
+
+<footer>Lesson 30 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

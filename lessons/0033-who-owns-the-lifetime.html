@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 33 — Who owns the lifetime · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 33 · Resource Management</p>
+<h1>Who owns the lifetime</h1>
+<p class="muted">Goal: hand a resource's lifetime to an owner you choose — an outer scope, a caller, or a child — and predict exactly when each one releases it.</p>
+
+<p><code>Effect.scoped</code> answers the lifetime question with "this block". That is the right answer surprisingly often, and the wrong answer whenever the value must outlive the block: a connection cached between requests, a resource passed to a background worker, a job handler that runs for hours. Then the question becomes <em>whose</em> scope, and there are three ways to answer it.</p>
+
+<h2>1. Capture the outer scope</h2>
+<p>Inside <code>Effect.scoped</code>, the ambient scope is the inner one. To make something outlive the block, capture the outer scope <em>before</em> entering, then acquire into it.</p>
+<pre><code class="language-typescript">const program = Effect.scoped(
+  Effect.gen(function*() {
+    const outer = yield* Effect.scope        // capture BEFORE entering
+
+    yield* Effect.scoped(
+      Effect.gen(function*() {
+        const shortLived = yield* connection   // inner scope: dies with this block
+        const longLived = yield* connection.pipe(Scope.provide(outer))
+        // longLived survives the block; shortLived does not
+      })
+    )
+  })
+)
+</code></pre>
+<p>Verified trace: <code>acquire short</code>, <code>acquire long</code>, <code>end inner</code>, <code>release short</code>, <code>after inner</code>, <code>release long</code>. Two acquisitions, two different lifetimes, decided by which scope received the finalizer.</p>
+<div class="callout"><strong>Capture before entering.</strong> Calling <code>Effect.scope</code> <em>inside</em> the inner block returns the inner scope, because the inner scope shadows the outer one. Verified: acquiring with that captured scope releases at the inner block's end — the exact opposite of the intent, with no type error to warn you. The capture has to happen before <code>Effect.scoped</code> opens.</div>
+
+<h2>2. <code>Scope.provide</code> — inject, never close</h2>
+<pre><code class="language-typescript">Scope.provide(effect, scope): Effect&lt;A, E, Exclude&lt;R, Scope&gt;&gt;
+effect.pipe(Scope.provide(scope))        // data-last form</code></pre>
+<p>It supplies a scope to an effect and removes <code>Scope</code> from the requirements. It does <strong>not</strong> close the scope. That is the whole point: you are saying "register here, I will decide when this ends."</p>
+<p>The obligation it creates is easy to forget: if nobody closes that scope, the finalizers never run. Not "run late" — never. There is no compiler check, because the scope was never in a requirement list; it was a value you passed.</p>
+
+<h2>3. <code>Scope.use</code> — inject, then close on exit</h2>
+<p>The variant that closes for you:</p>
+<pre><code class="language-typescript">Scope.use(effect, scope): Effect&lt;A, E, Exclude&lt;R, Scope&gt;&gt;</code></pre>
+<p>It runs the effect with the scope, then closes the scope with the effect's exit. Use it when you already have a <code>Closeable</code> and want exactly one execution to own it.</p>
+<p>And here is the trap that makes this a lesson rather than a one-liner:</p>
+<pre><code class="language-typescript">// ✗ the scope is created ONCE, at module load
+const shared = Scope.makeUnsafe()
+
+const once = connection.pipe(Scope.use(shared))
+
+yield* once   // acquires, then releases at the end
+yield* once   // acquires into a CLOSED scope → released immediately</code></pre>
+<p>Verified trace: <code>acquired</code>, <code>released</code>, <code>acquired</code>, <code>released</code> — the second acquisition is released the instant it registers, because <a href="0031-finalizers-with-an-exit.html">Lesson 31</a> §5 applies: a closed scope fulfils registrations immediately. The second run looks successful and does no work with a live resource.</p>
+<p>The fix is to create the scope <em>per execution</em>, inside the effect that runs it — or better, use <code>Effect.scoped</code>, which does exactly that.</p>
+
+<h2>4. <code>Scope.fork</code> — a child lifetime with an upper bound</h2>
+<p>Sometimes you want to give part of a lifetime away without giving up control of the whole. That is a child scope:</p>
+<pre><code class="language-typescript">Scope.fork(parent, strategy?): Effect&lt;Scope.Closeable&gt;</code></pre>
+<ul>
+<li>Closing the <strong>parent</strong> closes the child with the same exit, so the resource is released by the outer boundary at the latest.</li>
+<li>Closing the <strong>child</strong> first detaches it from the parent, then runs its finalizers. The parent is unaffected; it will not close the child again.</li>
+<li>Forking from an <strong>already-closed</strong> parent returns a child that is born closed — registrations run immediately.</li>
+</ul>
+<p>Verified both directions. Parent closes: <code>acquire child</code>, <code>parent body ends</code>, <code>release child</code>. Child closes first: <code>acquire child</code>, <code>release child</code>, then the parent keeps working and releases its own resource later.</p>
+<div class="diagram">  parent scope
+     │
+     ├── forked child scope ──► resource A   (released when child OR parent closes)
+     │
+     └── resource B                           (released when parent closes)
+</div>
+<p>The child is the primitive for "this resource belongs to <em>that</em> unit of work, but must never outlive the daemon." It is also the safe way to end a lifetime early: close the child you own, not a scope you borrowed (<a href="0032-scopes-by-hand.html">Lesson 32</a> §2).</p>
+
+<h2>5. Per-job scopes in a long-running loop</h2>
+<p>The most common real leak in a daemon is not a missing close. It is a close scheduled on the wrong scope:</p>
+<pre><code class="language-typescript">// ✗ every job's resources pile up on the daemon's scope
+while (true) {
+  const job = yield* nextJob
+  yield* handleJob(job)          // acquires inside; released at daemon shutdown
+}
+
+// ✓ each job gets its own lifetime
+while (true) {
+  const job = yield* nextJob
+  yield* Effect.scoped(handleJob(job))
+}</code></pre>
+<p>The second version releases per job, so memory and file descriptors stay bounded no matter how long the daemon runs. If a job must outlive its handler — a fire-and-forget upload — give it a forked child and close that child when the work finishes, not the parent.</p>
+
+<h2>6. Choosing an owner</h2>
+<table>
+<tr><th>You want the resource to live…</th><th>Hand its scope to</th></tr>
+<tr><td>for one expression</td><td><code>Effect.scoped(effect)</code></td></tr>
+<tr><td>for the rest of a larger block, across inner blocks</td><td><code>Effect.scope</code> captured first + <code>Scope.provide</code></td></tr>
+<tr><td>until exactly one execution finishes</td><td><code>Scope.use(execution, scope)</code>, scope created per run</td></tr>
+<tr><td>for a unit of work, bounded by a parent</td><td><code>Scope.fork(parent)</code></td></tr>
+<tr><td>until the application shuts down</td><td>a layer (<a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a>)</td></tr>
+<tr><td>until an external framework calls <code>dispose()</code></td><td><code>Scope.makeUnsafe</code> + <code>Scope.close</code> (<a href="0032-scopes-by-hand.html">Lesson 32</a>)</td></tr>
+</table>
+<p>Every row is the same question with a different answer: <em>which scope receives the finalizer?</em> Once you can name the scope, the release time is no longer a guess.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · provide and forget</span>You acquire a connection with <code>Scope.provide(outer)</code>, use it, and never close <code>outer</code>. The program exits normally. Did the connection close?</summary>
+<div class="answer">
+<p>No. <code>Scope.provide</code> only injects; it never closes. Without a <code>Scope.close</code> on that scope — or an outer owner such as <code>Effect.scoped</code> that closes it — the finalizer never runs.</p>
+<p>This is the one mistake in this lesson with no runtime symptom at all: no error, no warning, just a resource that stays open until the process dies. If you use <code>provide</code>, the close is part of the deal; <code>Scope.use</code> exists to make that automatic.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · captured in the wrong place</span>You want a connection to outlive an inner <code>Effect.scoped</code> block. You call <code>yield* Effect.scope</code> as the first line <em>inside</em> that block, then <code>Scope.provide</code> it. When is the connection released?</summary>
+<div class="answer">
+<p>At the end of the inner block — the opposite of the intent. The inner scope is ambient, so <code>Effect.scope</code> returns it, not the outer one. No type error: both are scopes and both accept registrations.</p>
+<p>The capture must happen before <code>Effect.scoped</code> opens. This is a strong argument for naming the captured scope <code>outer</code> and for keeping the capture adjacent to the block it must outlive.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the module-level scope</span><code>Scope.use(sharedScope)</code> is applied to the same effect twice, and <code>sharedScope</code> was created once at module load. What happens on the second run?</summary>
+<div class="answer">
+<p>The acquisition succeeds and is released immediately, because the first run closed the scope and a closed scope fulfils registrations at once. Verified: <code>acquired, released, acquired, released</code>.</p>
+<p>Nothing fails, which is what makes it dangerous: the second run believes it has a live resource. Create scopes per execution, or use <code>Effect.scoped</code>, which creates one per run by construction.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · child or parent first</span>A child scope holds a resource. The parent closes while the child is still in use. What happens to the resource — and what happens if the child closes first instead?</summary>
+<div class="answer">
+<p>Parent closes first: the parent closes the child with the same exit, so the resource is released. Child closes first: its finalizers run, it detaches from the parent, and the parent's later close does not touch it again.</p>
+<p>Both are safe because the child has an upper bound. The dangerous case is the one this prevents: a resource whose owner is ambiguous, released by neither or by both.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · the daemon loop</span>A worker processes one job per second for a month. Each handler acquires a temp directory with <code>acquireRelease</code> and yields it correctly. Where is the leak, if any?</summary>
+<div class="answer">
+<p>If the handler is invoked as <code>yield* handleJob(job)</code> with no <code>Effect.scoped</code>, the acquisition registers on the <em>daemon's</em> scope. The directories are never released during the month; they are all released at shutdown, if the daemon ever shuts down cleanly.</p>
+<p>This is why "I used acquireRelease" is not a complete answer to "where is the leak?". The bracket guarantees release at the scope's end; the scope's end is a separate decision, and inside a long-running loop it must be per iteration.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>Scope.provide</code> differs from <code>Scope.use</code> by…</p>
+  <button class="opt">closing the scope when the effect ends</button>
+  <button class="opt">injecting the scope without ever closing it</button>
+  <button class="opt">creating a fresh scope for each run</button>
+  <button class="opt">requiring a <code>Closeable</code> instead of a scope</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. <code>Effect.scope</code> inside an inner block returns…</p>
+  <button class="opt">the outermost scope in the whole program</button>
+  <button class="opt">a brand new empty scope each time</button>
+  <button class="opt">the scope of the currently running layer</button>
+  <button class="opt">the ambient scope, which is now inner</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. Closing a forked child scope first…</p>
+  <button class="opt">detaches it, leaving the parent unaffected</button>
+  <button class="opt">also closes the parent scope immediately</button>
+  <button class="opt">reopens the parent for further registrations</button>
+  <button class="opt">fails because children cannot close first</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. A per-job <code>Effect.scoped</code> in a loop prevents…</p>
+  <button class="opt">the job's own errors from reaching the daemon</button>
+  <button class="opt">the loop from ever being interrupted at shutdown</button>
+  <button class="opt">resources accumulating until the daemon finally shuts down</button>
+  <button class="opt">the job from acquiring more than one resource</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>The "Manually Create and Close Scopes" section of the <a href="https://effect.website/docs/v4/resource-management/scope.md">Scope page</a> introduces <code>Scope.provide</code> and shows merged versus separately closed scopes. The exact semantics of <code>provide</code>, <code>use</code>, and <code>fork</code> are in <code>node_modules/effect/src/Scope.ts</code> (lines ~325, ~509, ~652).</p>
+<p>Next: <a href="0034-fibers-that-die-with-their-scope.html">Lesson 34</a> binds <em>fibers</em> to scopes — background work that stops when its owner does.</p>
+
+<div class="callout">Lifetime is a decision, and every row of the table is that decision made explicit. If you are unsure which owner fits your case, describe the unit of work and what should outlive it, and we will map it to a scope together. The <a href="../index.html">index</a> has every lesson.</div>
+
+<footer>Lesson 33 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

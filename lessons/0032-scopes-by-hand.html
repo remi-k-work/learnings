@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 32 — Scopes by hand · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 32 · Resource Management</p>
+<h1>Scopes by hand</h1>
+<p class="muted">Goal: open and close a scope yourself, and predict the exact finalizer trace — order, failures, and what a second close does.</p>
+
+<p>Every scope so far was created for you by <code>Effect.scoped</code>. That covers lifetimes that match a block. The remaining lifetimes are the awkward ones: a connection cached between requests, a resource handed to another fiber, an object with a <code>dispose()</code> method that exists outside Effect entirely. For those, you build the scope.</p>
+
+<h2>1. The primitive</h2>
+<pre><code class="language-typescript">import { Effect, Exit, Scope } from "effect"
+
+const lifecycle = Effect.gen(function*() {
+  const scope = yield* Scope.make()          // Effect&lt;Scope.Closeable&gt;
+
+  yield* Scope.addFinalizer(scope, Effect.log("cleanup 1"))
+  yield* Scope.addFinalizer(scope, Effect.log("cleanup 2"))
+  yield* Scope.addFinalizerExit(scope, (exit) =&gt;
+    Effect.log(`cleanup 3, closed with ${exit._tag}`)
+  )
+
+  yield* Scope.close(scope, Exit.void)
+  //  cleanup 3
+  //  cleanup 2
+  //  cleanup 1
+})</code></pre>
+<p>Three facts are visible in that trace and worth stating separately:</p>
+<ul>
+<li><strong>Reverse order.</strong> Finalizers run newest-first, like stack unwinding. The last thing acquired is the first thing released.</li>
+<li><strong>Two registration forms.</strong> <code>addFinalizer</code> ignores the exit; <code>addFinalizerExit</code> receives it. Use the second whenever cleanup must branch on success versus failure.</li>
+<li><strong>You must close it.</strong> A manually made scope has no owner watching it. If nothing calls <code>Scope.close</code>, nothing runs — and no compiler will remind you, because the scope was never in anyone's requirement list.</li>
+</ul>
+
+<h2>2. <code>Closeable</code> versus the ambient <code>Scope</code></h2>
+<p>The types enforce a distinction that matters for safety:</p>
+<pre><code class="language-typescript">Scope.make(): Effect&lt;Scope.Closeable&gt;
+Scope.addFinalizer(scope: Scope, ...)
+Scope.close(scope: Scope.Closeable, exit: Exit&lt;A, E&gt;)</code></pre>
+<p><code>Closeable</code> extends <code>Scope</code> — everything you can do with a scope, plus the authority to close it. An ambient scope (what <code>Effect.scope</code> returns, or what <code>Effect.scoped</code> puts in context) is a plain <code>Scope</code>: it grants <em>registration</em>, never the right to end someone else's lifetime.</p>
+<div class="callout"><strong>Do not cast.</strong> If you find yourself wanting to close an ambient scope, the design is telling you that the lifetime belongs to someone else — the block, the layer, or the caller. Casting to <code>Closeable</code> would let you close a parent in the middle of its children's work. The correct move is to create a scope you own (this lesson) or fork a child one (<a href="0033-who-owns-the-lifetime.html">Lesson 33</a>).</div>
+
+<h2>3. Sequential or parallel finalization</h2>
+<p>The strategy is chosen when the scope is created:</p>
+<pre><code class="language-typescript">Scope.make()             // "sequential" — the default
+Scope.make("parallel")   // finalizers started concurrently
+</code></pre>
+<table>
+<tr><th>Strategy</th><th>Contract</th><th>Use when</th></tr>
+<tr><td><code>"sequential"</code></td><td>one finalizer at a time, each awaited before the next starts</td><td>order matters — rollback, dependent resources</td></tr>
+<tr><td><code>"parallel"</code></td><td>all started together, then awaited together</td><td>finalizers are independent and shutdown latency matters</td></tr>
+</table>
+<p>Parallel finalization is faster and unordered. Verified: with two registered finalizers, both run, but their interleaving is not something to build on. If two cleanups touch the same resource, they are not parallel candidates. Note there is no <code>parallelFinalizers</code> combinator in v4 — the strategy is a property of the scope, not of a region.</p>
+
+<h2>4. One failure does not cancel the others</h2>
+<p>Every finalizer runs, even when an earlier one fails. Failures are collected and combined into a single <code>Cause</code>; the close's exit is then a failure carrying that combined cause, and it is merged with whatever ended the body.</p>
+<pre><code class="language-typescript">yield* Scope.addFinalizer(scope, Effect.log("f1"))
+yield* Scope.addFinalizer(scope, Effect.log("f2").pipe(Effect.andThen(Effect.die("boom"))))
+yield* Scope.addFinalizer(scope, Effect.log("f3"))
+// trace: f3, f2, f1 — then the close fails with Die("boom")</code></pre>
+<p>Verified. The order is worth noticing: <code>f1</code> is the <em>oldest</em> registration, so it runs <em>last</em>, after the failure. A broken cleanup delays its neighbours but never robs them. This is the guarantee that makes independent compensations safe.</p>
+
+<h2>5. "Closed" means closing started</h2>
+<p>The scope's state moves to <code>Closed</code> <em>before</em> finalizers run. Two consequences, both easy to get wrong:</p>
+<ul>
+<li>A finalizer registered from inside a finalizer runs immediately, because the scope is already closed at that point.</li>
+<li>A second <code>Scope.close</code> during an in-flight close returns immediately; it does <strong>not</strong> wait for the first close to finish.</li>
+</ul>
+<p>Verified with a slow finalizer:</p>
+<pre><code class="language-typescript">// first close, in another fiber: runs a 100ms finalizer
+// main fiber, after 10ms:
+//
+// finalizer start
+// second close starts
+// second close returns      ← before the finalizer finished
+// finalizer end
+// first close returns</code></pre>
+<p>So a second close is a no-op, not a barrier. If shutdown code must wait for cleanup, await the <em>original</em> close (the fiber or effect that owns it), or coordinate with a signal. This differs from <code>ManagedRuntime.dispose</code>, where repeated calls do join the ongoing disposal — do not carry that intuition over.</p>
+
+<h2>6. <code>closeUnsafe</code>, and when to touch it</h2>
+<pre><code class="language-typescript">Scope.closeUnsafe(scope, exit): Effect&lt;void&gt; | undefined</code></pre>
+<p>It marks the scope closed synchronously and returns the effect that runs the finalizers — or <code>undefined</code> if there is nothing to do. If you take the returned effect, you must run it <strong>uninterruptibly</strong>; dropping it, or interrupting it, skips cleanup that the scope will never offer again (the scope is already closed, so retrying close cannot recover it).</p>
+<p>Reach for it only when a non-Effect API forces synchronous semantics. When you control the call site, <code>Scope.close</code> is the safe form: it handles the uninterruptible region for you.</p>
+
+<h2>7. The interop shape</h2>
+<p>The canonical use is an object whose lifetime is controlled by framework code: <code>start()</code> / <code>stop()</code>, a plugin container, a test harness. Own a scope in the instance, register into it on start, close it on stop:</p>
+<pre><code class="language-typescript">import { Effect, Exit, Scope } from "effect"
+
+class Plugin {
+  private readonly scope = Scope.makeUnsafe()
+
+  start() {
+    return Effect.runPromise(
+      startResources.pipe(Scope.provide(this.scope))   // register, do not close
+    )
+  }
+
+  stop() {
+    return Effect.runPromise(Scope.close(this.scope, Exit.void))
+  }
+}</code></pre>
+<p><code>Scope.makeUnsafe</code> exists for exactly this: construction outside an Effect, in a field initializer or a constructor. The scope lives as long as the instance, and the instance's <code>stop()</code> is the owner that ends it.</p>
+<div class="callout"><strong>The trade you just made.</strong> A manual scope converts "when does this close?" from a type-level question into a lifecycle question about your object. That is acceptable when an external framework owns the object — and a leak waiting to happen when you create a manual scope just to avoid learning the eliminators. Prefer <code>Effect.scoped</code>, a layer, or a caller-owned scope first.</div>
+
+<h2>8. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the order</span>You register <code>a</code>, then <code>b</code>, then a <code>closeUnsafe</code>-free <code>c</code>. You close the scope. In what order do they run — and which one sees the failure if the body failed?</summary>
+<div class="answer">
+<p><code>c</code>, <code>b</code>, <code>a</code> — reverse registration. All three see the same closing exit, so if the body failed, all three can roll back; if it succeeded, all three see a success exit.</p>
+<p>The mental model is a stack: acquisition pushes, close pops. A transaction built from this automatically unwinds dependencies in the right order, which is the whole reason <a href="0031-finalizers-with-an-exit.html">Lesson 31</a>'s workspace needed no explicit ordering.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the impatient second close</span>A shutdown handler calls <code>Scope.close(scope, Exit.void)</code> while another fiber is already closing the same scope and running a slow finalizer. Does the handler wait for cleanup to finish?</summary>
+<div class="answer">
+<p>No. The scope is already marked <code>Closed</code>, so the second close returns immediately — verified: it returns before the first close's finalizer completes.</p>
+<p>This is a real shutdown bug shape: the process exits while cleanup is still running. If the handler must guarantee cleanup, it has to await the original close, or the code that owns the scope has to expose a completion signal. Do not use "call close again" as a barrier.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · a cleanup that dies</span>Three finalizers are registered; the middle one (in run order) defects. What runs, and what does the closing fiber observe?</summary>
+<div class="answer">
+<p>All three run. The failure does not cancel the remaining finalizers. The close reports a failure whose <code>Cause</code> contains the defect, combined with the body's cause if the body also failed.</p>
+<p>Design consequence: compensations can be independent. One broken undo costs you its own cleanup, not everyone else's — but the combined cause means you will still see it at the top. If you need to know <em>which</em> compensation failed, log inside each finalizer; the combined cause preserves the details but not a tidy label.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · which scope may you close?</span>Inside an <code>Effect.scoped</code> block you call <code>yield* Effect.scope</code> and then try <code>Scope.close(that, Exit.void)</code>. Does it compile?</summary>
+<div class="answer">
+<p>No. <code>Effect.scope</code> returns the ambient <code>Scope</code>, and <code>Scope.close</code> requires <code>Scope.Closeable</code>. The ambient scope grants registration only.</p>
+<p>The restriction is not pedantry: closing a scope you do not own would end a lifetime that other code is still relying on — the block's own finalization would then run against a scope that is already shut. If you need to end part of a lifetime early, fork a child scope (<a href="0033-who-owns-the-lifetime.html">Lesson 33</a>) and close that.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · parallel by choice</span>You have four finalizers that each close an independent socket. Sequential or parallel — and what do you give up?</summary>
+<div class="answer">
+<p>Parallel is defensible: the sockets are independent, and shutdown latency is divided by roughly four. You give up ordering and deterministic interleaving — you cannot rely on which socket closes first, and any shared logging will interleave.</p>
+<p>Do not choose parallel when two finalizers touch the same resource, or when one is a rollback that must observe the state the other leaves behind. "Independent" is the test, not "fast".</p>
+</div>
+</details>
+
+<h2>9. Check yourself</h2>
+
+<div class="quiz" data-answer="3">
+  <p class="q">1. Finalizers on a scope run in…</p>
+  <button class="opt">in registration order, oldest first</button>
+  <button class="opt">random order chosen by runtime</button>
+  <button class="opt">parallel order even when sequential</button>
+  <button class="opt">reverse registration order, newest first</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. <code>Scope.close</code> requires <code>Closeable</code> because…</p>
+  <button class="opt">an ambient scope grants registration only</button>
+  <button class="opt">closing is always an uninterruptible operation</button>
+  <button class="opt">only layers may create real scopes</button>
+  <button class="opt">the exit value must be successful</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. A second close during an in-flight close…</p>
+  <button class="opt">waits for the finalizers to finish</button>
+  <button class="opt">runs the finalizers a second time</button>
+  <button class="opt">returns immediately without waiting at all</button>
+  <button class="opt">reopens the scope for new work</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. When one finalizer fails, the others…</p>
+  <button class="opt">are skipped, preserving the first error</button>
+  <button class="opt">still run, with their causes combined</button>
+  <button class="opt">run again until one finally succeeds</button>
+  <button class="opt">become defects on the calling fiber</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>10. Primary source</h2>
+<p>The <a href="https://effect.website/docs/v4/resource-management/scope.md">Scope page</a> documents <code>Scope.make</code>, <code>addFinalizer</code>, manual closing, and the reverse-order rule, with runnable examples. The state model — <code>Empty</code> / <code>Open</code> / <code>Closed</code>, the strategies, and the guarantee that every finalizer runs — is in <code>node_modules/effect/src/Scope.ts</code> and the close implementation in <code>src/internal/effect.ts</code>.</p>
+<p>Next: <a href="0033-who-owns-the-lifetime.html">Lesson 33</a> uses manual scopes for their real purpose — handing a lifetime to somebody else.</p>
+
+<div class="callout">Manual scopes are the escape hatch, not the default. If you can describe the lifetime in one sentence ("as long as this request", "until shutdown", "until the worker finishes"), there is a combinator that expresses it. The <a href="../index.html">index</a> has the full course map.</div>
+
+<footer>Lesson 32 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

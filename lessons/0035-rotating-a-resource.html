@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 35 — Rotating a resource · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 35 · Resource Management</p>
+<h1>Rotating a resource</h1>
+<p class="muted">Goal: replace a live resource — a client, a connection, a credential — without a window where readers see a dead one, using <code>ScopedRef</code>.</p>
+
+<p>Some resources are not acquired once. An OAuth client must be rebuilt when its token expires; a TLS connection must be renewed before the certificate does; a config-driven HTTP client must pick up a new base URL. Each replacement is an acquisition and each old value is a release, which sounds like a job for a scope — except the replacement happens <em>while readers are using the current value</em>.</p>
+
+<h2>1. Why a plain ref is not enough</h2>
+<pre><code class="language-typescript">let client = yield* makeClient(token)   // acquired somewhere
+// later, on refresh:
+yield* closeClient(client)
+client = yield* makeClient(freshToken)</code></pre>
+<p>Two problems hide in those three lines:</p>
+<ul>
+<li><strong>A window.</strong> Between <code>closeClient</code> and reassignment, readers hold a closed client. If the new acquisition fails, the window never closes.</li>
+<li><strong>No owner.</strong> Nothing guarantees the last client is closed when the surrounding program ends. The finalizer was registered by whoever acquired it, and the mutable variable forgot.</li>
+</ul>
+<p><code>ScopedRef&lt;A&gt;</code> is a mutable reference whose value has a <em>scope</em>. Replacing the value closes the old generation's scope; closing the ref's owner closes the current one. Readers just call <code>get</code>.</p>
+
+<h2>2. Two ways to construct one</h2>
+<pre><code class="language-typescript">// a value with no resources — note the thunk
+const config = yield* ScopedRef.make(() =&gt; defaultConfig)
+// Effect&lt;ScopedRef&lt;Config&gt;, never, Scope&gt;
+
+// a value that needs acquiring
+const client = yield* ScopedRef.fromAcquire(makeClient(token))
+// Effect&lt;ScopedRef&lt;Client&gt;, ClientError, Scope&gt;</code></pre>
+<p><code>make</code> takes a <code>LazyArg</code>, not a value: <code>ScopedRef.make(0)</code> does not compile, <code>ScopedRef.make(() =&gt; 0)</code> does. The thunk exists so the ref is a description that can be created once per run rather than a value captured at module load.</p>
+<p>Use <code>fromAcquire</code> whenever the initial value owns resources. <code>make</code> does not track acquisition — it assumes the value is inert — so pairing it with a resource would leave that resource unowned.</p>
+<p>Both require <code>Scope</code>: the ref needs an owner to close the generation that is current when the owner ends.</p>
+
+<h2>3. Reading is trivial</h2>
+<pre><code class="language-typescript">const current = yield* ScopedRef.get(client)   // Effect&lt;Client&gt;
+const same = ScopedRef.getUnsafe(client)       // synchronous
+</code></pre>
+<p><code>get</code> never requires a scope and never blocks on a replacement beyond the instant of the read. That is the property that makes <code>ScopedRef</code> usable on a hot path: readers do not participate in the replacement protocol.</p>
+
+<h2>4. <code>set</code> — acquire, then swap, then release</h2>
+<pre><code class="language-typescript">yield* ScopedRef.set(client, makeClient(freshToken))
+// Effect&lt;void, ClientError&gt; — the acquire's Scope is absorbed by the ref</code></pre>
+<p>The order is the whole design. Verified trace for a successful replacement:</p>
+<pre><code class="language-typescript">// acquire v1
+// acquire v2     ← the replacement is acquired first
+// release v1     ← only then is the old generation closed
+// current v2</code></pre>
+<p>And when the replacement fails, verified:</p>
+<pre><code class="language-typescript">// acquire v1
+// acquire v2
+// release v2     ← the failed acquisition's scope is cleaned up
+// current v1     ← the old value is still alive and installed</code></pre>
+<p>So a refresh failure never leaves you with no client. That is the availability property you want from a credential rotation: keep serving on the old token until the new one actually works.</p>
+<p>Three more guarantees, all worth knowing:</p>
+<ul>
+<li><strong>Synchronized.</strong> An internal semaphore serializes replacements, so two concurrent refreshes do not interleave into a mixed generation.</li>
+<li><strong>Uninterruptible.</strong> A <code>set</code> runs to completion; interrupting the caller does not leave the ref half-swapped.</li>
+<li><strong>Not switched on a broken release.</strong> If the old generation's finalizer defects, the replacement scope is closed and the ref is not switched, so the newly acquired resource cannot leak.</li>
+</ul>
+
+<h2>5. The refresh loop</h2>
+<pre><code class="language-typescript">const serve = Effect.scoped(
+  Effect.gen(function*() {
+    const token = yield* fetchToken
+    const clientRef = yield* ScopedRef.fromAcquire(makeClient(token))
+
+    yield* Effect.gen(function*() {
+      while (true) {
+        yield* Effect.sleep("55 minutes")
+        const fresh = yield* fetchToken
+        yield* ScopedRef.set(clientRef, makeClient(fresh))
+      }
+    }).pipe(Effect.forkScoped)          // bounded by the serving scope
+
+    yield* handleRequests(clientRef)    // readers: ScopedRef.get(clientRef)
+  })
+)</code></pre>
+<p>Read the lifetimes: the current client is owned by the ref, the ref is owned by the serving scope, and the refresh fiber is owned by the same scope. Shutdown closes the scope, which interrupts the refresher and then closes the current client — one owner, one ending. No <code>let</code>, no close-on-refresh branch, no shutdown hook.</p>
+<div class="callout"><strong>Why <code>set</code> is not <code>swap</code>.</strong> A conventional ref swap is instantaneous but has no cleanup story; <code>ScopedRef</code> swaps by <em>acquiring, then releasing</em>, exactly like a transaction that must keep serving. If you need zero-downtime and the new value is expensive to build, that is the right cost: you briefly hold two generations.</div>
+
+<h2>6. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the thunk</span><code>ScopedRef.make(0)</code> versus <code>ScopedRef.make(() =&gt; 0)</code>. Which compiles, and why is the other one forbidden?</summary>
+<div class="answer">
+<p>Only the thunk version compiles. <code>make</code> accepts a <code>LazyArg&lt;A&gt;</code>, so it can defer obtaining the value until the ref is created in a run.</p>
+<p>It also forces a decision: a plain value at construction time looks like it could be shared, and a <code>ScopedRef</code> must never be a module-level singleton — its owner scope would be closed after the first run, exactly like the module-level scope in <a href="0033-who-owns-the-lifetime.html">Lesson 33</a>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the failed refresh</span>A token refresh acquires the new client successfully, then the validation call fails, so the acquisition fails. What does a reader see on its next <code>get</code>?</summary>
+<div class="answer">
+<p>The old client, still installed and still open. <code>set</code> closes the failed replacement's scope and propagates the error without switching. Verified: <code>acquire v1</code>, <code>acquire v2</code>, <code>release v2</code>, <code>current v1</code>.</p>
+<p>This is why the acquire-then-release order matters. Reversing it would produce a ref that is empty exactly when the refresh fails — the worst possible moment to have no client.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · two refreshers</span>Two fibers call <code>ScopedRef.set</code> at the same moment with different tokens. What is the final state, and how many releases happen?</summary>
+<div class="answer">
+<p>They serialize: one replacement completes fully before the other begins. The first installs its client and releases the previous generation; the second installs its client and releases the first refresher's client. Final state is whichever ran second, and each old generation is released exactly once.</p>
+<p>The semaphore is internal, so you do not add locking yourself. What you should still avoid is <em>depending</em> on which refresh wins — order is serialized, not scheduled.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the reader's scope</span>Does <code>ScopedRef.get(ref)</code> require a <code>Scope</code>? Does a reader need to close anything?</summary>
+<div class="answer">
+<p>No and no. <code>get</code> is <code>Effect&lt;A&gt;</code> with no requirement, and the reader never participates in release. That is the point of concentrating ownership in the ref: any number of readers can hold a reference to the current value without owning it.</p>
+<p>The constraint that follows: a reader must not <em>retain</em> the value beyond the current generation. If the client can be swapped while a slow request is in flight, that request may finish against a client whose scope has been closed. <code>ScopedRef</code> gives you safe <em>swap</em>, not safe <em>long-lived borrowing</em>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · owner closes mid-set</span>The owning scope closes while a <code>set</code> is acquiring its replacement. What happens to the new resource?</summary>
+<div class="answer">
+<p>The ref closes the in-flight replacement's scope and does not install it. Because <code>set</code> is uninterruptible and synchronized, it cannot leave a half-installed generation; but the ref's owner has ended, so the acquisition is refused rather than adopted.</p>
+<p>This is the same discipline as registrations on a closed scope (<a href="0031-finalizers-with-an-exit.html">Lesson 31</a>): a resource acquired after the deadline is released immediately, not silently leaked.</p>
+</div>
+</details>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>ScopedRef.set</code> acquires the replacement…</p>
+  <button class="opt">after first releasing the previous whole generation</button>
+  <button class="opt">before first releasing the previous whole generation</button>
+  <button class="opt">without releasing any of the previous values</button>
+  <button class="opt">only when the previous value is inert</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. A failed replacement acquisition leaves…</p>
+  <button class="opt">the ref empty until a retry</button>
+  <button class="opt">a half-installed new value in place</button>
+  <button class="opt">both of the generations alive permanently</button>
+  <button class="opt">the old value installed and open</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>ScopedRef.make</code> takes a thunk because…</p>
+  <button class="opt">the ref is created per run, unshared</button>
+  <button class="opt">values cannot be passed to Effect APIs</button>
+  <button class="opt">the thunk makes every replacement much cheaper</button>
+  <button class="opt">it allows a ref without any scope</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. <code>ScopedRef.get</code> requires…</p>
+  <button class="opt">a fresh scope for each read</button>
+  <button class="opt">a lock held across the read</button>
+  <button class="opt">nothing; readers do not own it</button>
+  <button class="opt">the ref to be uninterruptible first</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p><code>ScopedRef</code> is documented in <code>node_modules/effect/src/ScopedRef.ts</code> — <code>make</code> @160, <code>fromAcquire</code> @87, <code>set</code> @182, <code>get</code> @132 — and the release-on-replace semantics are covered by <code>test/ScopedRef.test.ts</code>, which is the most precise statement of the edge cases (failed replace, in-flight replacement, finalizer defects).</p>
+<p>Next: <a href="0036-borrowed-not-owned.html">Lesson 36</a> generalizes "many equivalent resources, borrowed one at a time" into a pool.</p>
+
+<div class="callout">Rotation is the one place where holding two generations at once is a feature. If that tradeoff is unclear for your client, tell me the refresh path and we will trace which reader can still be holding the old generation. The <a href="../index.html">index</a> has every lesson.</div>
+
+<footer>Lesson 35 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

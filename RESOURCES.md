@@ -1,4 +1,4 @@
-# Effect Services, Layers &amp; Error Management Resources
+# Effect Services, Layers, Errors &amp; Resources Resources
 
 ## Knowledge
 
@@ -29,6 +29,16 @@
 - Library reporting implementation: `node_modules/effect/src/ErrorReporter.ts`, `internal/effect.ts` (`withErrorReporting` @7158, `reportCauseUnsafe` @7186), and its real use in `http-api/HttpApiBuilder.ts` (~1053, report-then-translate) + `http/HttpServerError.ts` (client errors carry `ErrorReporter.ignore`). Use for: predicting exact runtime behaviour — these were verified by executing programs with `tsx`.
 - Library error examples: `node_modules/effect/ai-docs/src/01_effect/04_errors/` (`01_error-handling.ts`, `10_catch-tags.ts`, `20_reason-errors.ts`)
   Canonical `Schema.TaggedError` + `catchTag`/`catchTags`/`catchReason(s)`/`unwrapReason`. Use for: first-party code shapes (Lesson 17+).
+- [Effect docs: Resource Management — Introduction (v4)](https://effect.website/docs/v4/resource-management/introduction.md)
+  Official guide to `ensuring` / `onExit` / `onError`, `acquireUseRelease`, and the "sequencing operations" workspace transaction (bucket → index → row, with rollback). Use for: authoritative semantics for Lessons 28, 30, and 31.
+- [Effect docs: Resource Management — Scope (v4)](https://effect.website/docs/v4/resource-management/scope.md)
+  Official guide to `Scope.make` / `addFinalizer` / `close`, reverse finalizer order, `acquireRelease`, `Effect.scoped`, and `Scope.provide` with merged vs separately closed scopes. Use for: Lessons 29, 31, 32, 33.
+- Local skill note: `_scratchpad/effect-scope.md`
+  Comprehensive v4 scope guide: acquire/finalizer matrix, `scopedWith`, manual scopes, `Scope.fork`, closed-scope semantics, fibers, `ScopedRef`, pool checkout, 16 common mistakes. Baseline says effect@4.1.7 but all API claims used in the lessons were re-checked against 4.2.1 (`Scope.ts`, `Effect.ts`, `Pool.ts`, `ScopedRef.ts`) and executed with `tsx`. Use for: edge cases and the diagnostic table in the reference.
+- Library resource examples: `node_modules/effect/ai-docs/src/01_effect/05_resources/` (`10_acquire-release.ts`, `20_layer-side-effects.ts`, `30_layer-map.ts`)
+  `acquireRelease` inside a service layer, the `Layer.effectDiscard` + `forkScoped` background-task pattern, and keyed `LayerMap`. Use for: first-party code shapes (Lessons 34, 36).
+- Verification scripts: `_scratchpad/verify-scope.ts` … `verify-scope5.ts` (gitignored)
+  Runnable proofs of every behavioural claim in Part III: finalizer order, failing finalizers, closed-scope immediate release, escaped `Effect.scoped` values, double-close non-blocking, `Scope.provide` on closed scopes, `ScopedRef.set` acquire-before-release and failure recovery, pool checkout. Use for: re-verifying before editing a lesson, and for any future resource question.
 
 ## Wisdom (Communities)
 

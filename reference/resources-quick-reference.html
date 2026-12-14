@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Resources Quick Reference · Effect</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Reference · Effect v4 (4.2.1)</p>
+<h1>Resources Quick Reference</h1>
+<p class="muted">Companion to the Resource Management series (Lessons 28+). Signatures and behaviours verified against <code>node_modules/effect/src</code> and by running programs with <code>tsx</code>.</p>
+
+<h2>The one question</h2>
+<div class="diagram">  who owns this resource, and when do they let go?
+
+  effect's extent ──► ensuring / onExit / onError
+  a scope         ──► acquireRelease / addFinalizer / forkScoped
+  a callback      ──► acquireUseRelease / Pool.use
+  a key or pool   ──► LayerMap / Pool / ScopedRef</div>
+<p>Every API below is an answer to that question at a different scale. If you can name the owner, the release time is determined.</p>
+
+<h2>Cleanup tied to an effect</h2>
+<table>
+<tr><th>Combinator</th><th>Runs on</th><th>Receives</th><th>Cleanup errors</th></tr>
+<tr><td><code>ensuring(finalizer)</code></td><td>success, failure, interrupt</td><td>nothing</td><td>must be <code>never</code></td></tr>
+<tr><td><code>onExit(f)</code></td><td>success, failure, interrupt</td><td><code>Exit&lt;A, E&gt;</code></td><td>join <code>E</code></td></tr>
+<tr><td><code>onError(f)</code></td><td>failure or interrupt</td><td><code>Cause&lt;E&gt;</code></td><td>must be <code>never</code></td></tr>
+<tr><td><code>onInterrupt(f)</code></td><td>interrupt only</td><td>interrupting fiber ids</td><td>join <code>E</code></td></tr>
+</table>
+<ul>
+<li>All run in an <strong>uninterruptible</strong> region; an interrupt during cleanup waits for it.</li>
+<li>They fire only if the effect <em>starts</em>.</li>
+<li><code>onError</code> also runs on interruption (interrupt is a failure cause) and does not recover it.</li>
+<li>A <strong>defect</strong> in a finalizer is not prevented by any of these types; it can replace a success with a failure.</li>
+</ul>
+
+<h2>Cleanup tied to a value</h2>
+<pre><code class="language-typescript">Effect.acquireRelease(acquire, release, { interruptible?: boolean })
+  acquire: Effect&lt;A, E, R&gt;
+  release: (a: A, exit: Exit&lt;unknown, unknown&gt;) =&gt; Effect&lt;unknown, never, R2&gt;
+  returns: Effect&lt;A, E, R | R2 | Scope&gt;
+
+Effect.acquireUseRelease(acquire, use, release)
+  use:     (a: A) =&gt; Effect&lt;A2, E2, R2&gt;
+  release: (a: A, exit: Exit&lt;A2, E2&gt;) =&gt; Effect&lt;void, E3, R3&gt;
+  returns: Effect&lt;A2, E | E2 | E3, R | R2 | R3&gt;
+
+Effect.acquireDisposable(acquire)   // uses Symbol.dispose / Symbol.asyncDispose
+  returns: Effect&lt;A, E, R | Scope&gt;
+
+Effect.addFinalizer((exit) =&gt; Effect&lt;void, never, R&gt;)
+  returns: Effect&lt;void, never, R | Scope&gt;</code></pre>
+<table>
+<tr><th>Guarantee</th><th><code>acquireRelease</code></th><th><code>acquireUseRelease</code></th></tr>
+<tr><td>Registration atomic with acquisition</td><td>yes (uninterruptible mask)</td><td>yes</td></tr>
+<tr><td>Scope in <code>R</code></td><td>yes</td><td>no</td></tr>
+<tr><td>Release may fail</td><td>no — <code>never</code></td><td>yes — <code>E3</code>, combined with <code>E2</code></td></tr>
+<tr><td>Release sees</td><td>the scope's closing exit</td><td>the <em>use</em> step's exit</td></tr>
+<tr><td>Acquisition interrupted</td><td>delayed, not cancelled</td><td>delayed, not cancelled</td></tr>
+<tr><td>Acquisition fails</td><td>no finalizer registered</td><td>no release</td></tr>
+<tr><td>Release services</td><td>captured at acquisition</td><td>provided at the call site</td></tr>
+</table>
+<p><code>acquireRelease</code>'s release is typed <code>never</code>; handle its errors inside it. <code>acquireUseRelease</code>'s release is typed <code>E3</code>; a failure there fails the whole effect.</p>
+
+<h2>Scope: type and eliminators</h2>
+<pre><code class="language-typescript">Scope.make(strategy?: "sequential" | "parallel"): Effect&lt;Scope.Closeable&gt;
+Scope.makeUnsafe(strategy?): Scope.Closeable
+
+Scope.close(scope: Closeable, exit: Exit&lt;A, E&gt;): Effect&lt;void&gt;
+Scope.closeUnsafe(scope: Closeable, exit): Effect&lt;void&gt; | undefined
+
+Scope.provide(effect, scope)   // inject, never close
+Scope.use(effect, scope)       // inject, close with the effect's exit
+Scope.fork(scope, strategy?)   // child Closeable registered on parent
+
+Effect.scoped(effect)          // fresh scope, closed with the effect's exit
+Effect.scopedWith((scope) =&gt; effect)  // hands you the scope explicitly
+Effect.scope                   // the ambient scope, as a requirement
+</code></pre>
+<table>
+<tr><th>Want the lifetime to be…</th><th>Eliminator</th></tr>
+<tr><td>one expression / run</td><td><code>Effect.scoped</code></td></tr>
+<tr><td>a larger block, surviving inner blocks</td><td>capture <code>Effect.scope</code> first + <code>Scope.provide</code></td></tr>
+<tr><td>exactly one execution of a caller-owned scope</td><td><code>Scope.use</code> with a scope created per run</td></tr>
+<tr><td>a unit of work, bounded by a parent</td><td><code>Scope.fork(parent)</code></td></tr>
+<tr><td>the layer / application</td><td><code>Layer.effect</code> (absorbed automatically)</td></tr>
+<tr><td>an external object's <code>dispose()</code></td><td><code>Scope.makeUnsafe</code> + <code>Scope.close</code></td></tr>
+</table>
+<p><code>Scope</code> in <code>R</code> means "a finalizer is registered; the lifetime is undecided". <code>Effect.runPromise</code> requires <code>never</code>, so the debt must be paid before the boundary.</p>
+
+<h2>Finalizer semantics</h2>
+<table>
+<tr><th>Rule</th><th>Behaviour</th></tr>
+<tr><td>Order</td><td>reverse registration (LIFO)</td></tr>
+<tr><td>Strategy</td><td><code>"sequential"</code> default; <code>"parallel"</code> starts all, order not guaranteed</td></tr>
+<tr><td>Failure</td><td>all finalizers run; failures combined into one <code>Cause</code> with the body's</td></tr>
+<tr><td>Interruption</td><td>finalizers still run, uninterruptibly; the close waits</td></tr>
+<tr><td>Closed scope</td><td><code>addFinalizer</code> / <code>acquireRelease</code> runs the finalizer immediately with the stored exit</td></tr>
+<tr><td>Second close</td><td>no-op that returns immediately; it does <em>not</em> await an in-flight close</td></tr>
+<tr><td>Closing state</td><td><code>Closed</code> means closing has started, not finished</td></tr>
+<tr><td>Services</td><td>captured at registration, re-provided at close</td></tr>
+<tr><td><code>Closeable</code></td><td>required by <code>close</code>; an ambient <code>Scope</code> grants registration only</td></tr>
+</table>
+
+<h2>Fibers as resources</h2>
+<pre><code class="language-typescript">effect.pipe(Effect.forkScoped)                  // owned by the ambient scope
+Effect.forkIn(effect, scope)                    // owned by an explicit scope
+effect.pipe(Effect.forkDetach)                  // outlives every scope (danger)
+</code></pre>
+<ul>
+<li>Closing the owning scope <strong>interrupts</strong> the fiber and waits for its finalizers.</li>
+<li><code>forkScoped</code> starts deferred unless <code>{ startImmediately: true }</code>; deferred fibers may never start before an early close, so their finalizers never register.</li>
+<li>Background task in an app: <code>Layer.effectDiscard</code> + <code>forkScoped</code>.</li>
+<li><code>forkDetach</code> must not touch resources owned by a shorter-lived scope — that is use-after-release.</li>
+</ul>
+
+<h2><code>ScopedRef</code>: a value with a lifetime</h2>
+<pre><code class="language-typescript">ScopedRef.make(() =&gt; value): Effect&lt;ScopedRef&lt;A&gt;, never, Scope&gt;      // thunk!
+ScopedRef.fromAcquire(acquire): Effect&lt;ScopedRef&lt;A&gt;, E, Scope&gt;
+ScopedRef.get(ref): Effect&lt;A&gt;
+ScopedRef.set(ref, acquire): Effect&lt;void, E&gt;
+</code></pre>
+<table>
+<tr><th>Event</th><th>Order</th></tr>
+<tr><td><code>set</code> succeeds</td><td>acquire new → close old → install new</td></tr>
+<tr><td><code>set</code> acquisition fails</td><td>close failed replacement's scope → old stays installed</td></tr>
+<tr><td>old finalizer defects during <code>set</code></td><td>replacement scope closed; ref not switched</td></tr>
+<tr><td>owner scope closes</td><td>current generation closed; in-flight replacement refused</td></tr>
+</table>
+<p><code>set</code> is synchronized and uninterruptible. <code>get</code> needs no scope. Readers must not retain a value past its generation.</p>
+
+<h2><code>Pool</code>: many equivalent items</h2>
+<pre><code class="language-typescript">Pool.make({ acquire, size, concurrency? }): Effect&lt;Pool&lt;A, E&gt;, never, R | Scope&gt;
+Pool.makeWithTTL({ acquire, min, max, timeToLive, timeToLiveStrategy? })
+Pool.get(pool): Effect&lt;A, E, Scope&gt;          // checkout = scope lifetime
+Pool.use(pool, use): Effect&lt;A2, E | E2, R2&gt;  // checkout = callback lifetime
+</code></pre>
+<ul>
+<li>The pool's scope owns the items; a checkout is a separate, shorter lifetime.</li>
+<li><code>Effect.scoped(Pool.get(pool))</code> ends the checkout <strong>before</strong> you use the item — prefer <code>Pool.use</code>.</li>
+<li>TTL defaults to <code>"usage"</code> (idle unreserved excess, from last release); <code>"creation"</code> ages items. Reclamation is checked once per TTL, so up to ~2× duration.</li>
+<li>Pool = interchangeable items; <code>LayerMap</code> = distinct items per key.</li>
+</ul>
+
+<h2>v3 → v4 renames</h2>
+<table>
+<tr><th>v3</th><th>v4</th></tr>
+<tr><td><code>Scope.extend</code></td><td><code>Scope.provide</code></td></tr>
+<tr><td><code>Layer.scoped</code></td><td><code>Layer.effect</code> (already absorbs <code>Scope</code>)</td></tr>
+<tr><td><code>Layer.scopedDiscard</code></td><td><code>Layer.effectDiscard</code></td></tr>
+<tr><td><code>Effect.acquireReleaseInterruptible</code></td><td><code>acquireRelease(..., { interruptible: true })</code></td></tr>
+<tr><td><code>Effect.parallelFinalizers</code></td><td><code>Scope.make("parallel")</code></td></tr>
+<tr><td><code>Effect.fork</code> / <code>forkDaemon</code></td><td><code>Effect.forkChild</code> / <code>Effect.forkDetach</code></td></tr>
+</table>
+
+<h2>Diagnostics</h2>
+<table>
+<tr><th>Symptom</th><th>Likely cause</th></tr>
+<tr><td>Resource works inside a function, dead after it returns</td><td>value escaped its <code>Effect.scoped</code> block (or a <code>Pool.get</code> checkout)</td></tr>
+<tr><td>Nothing is ever released in a long-running app</td><td><code>Scope</code> eliminated only at the root; no per-request / per-job boundary</td></tr>
+<tr><td>Cleanup never runs, no error</td><td><code>Scope.provide</code> used without a later <code>Scope.close</code></td></tr>
+<tr><td>Second run sees a dead resource</td><td>scope created once at module level and reused via <code>Scope.use</code></td></tr>
+<tr><td>"Closed while in use"</td><td>detached fiber outlived the resource's scope</td></tr>
+<tr><td>Two fibers on one connection</td><td><code>Effect.scoped(Pool.get(pool))</code> returned the checkout early</td></tr>
+<tr><td>Refresh leaves no client</td><td>release-before-acquire; use <code>ScopedRef.set</code></td></tr>
+<tr><td>Shutdown hangs</td><td>an unbounded finalizer or a fiber that ignores interruption</td></tr>
+</table>
+
+<h2>Common mistakes</h2>
+<ol>
+<li>Using <code>ensuring</code> as if it were <code>acquireRelease</code> — it guards an effect, not a value.</li>
+<li>Separating acquisition from registration by hand; interruption in between leaks.</li>
+<li>Expecting <code>Scope.provide</code> to close; it only injects.</li>
+<li>Eliminating <code>Scope</code> at the app root because the compiler asked; everything then lives forever.</li>
+<li>Assuming a second <code>Scope.close</code> waits for cleanup — it does not.</li>
+<li>Assuming finalizers stop at the first failure — they do not.</li>
+<li>Using <code>Scope.closeUnsafe</code> and dropping/interrupting the returned effect.</li>
+<li>Capturing <code>Effect.scope</code> <em>inside</em> the inner block when you meant the outer one.</li>
+<li>Using <code>forkDetach</code> for work that touches scoped resources.</li>
+<li>Calling <code>ScopedRef.make(value)</code> instead of <code>make(() =&gt; value)</code>.</li>
+<li>Reading <code>ScopedRef</code> once and holding the value across a rotation.</li>
+<li>Treating a pooled checkout as if it were the item's lifetime.</li>
+</ol>
+
+<h2>Source map</h2>
+<ul>
+<li><code>node_modules/effect/src/Effect.ts</code>: <code>scoped</code> @14152, <code>scopedWith</code> @14197, <code>acquireRelease</code> @14268, <code>acquireUseRelease</code> @14406, <code>addFinalizer</code> @14460, <code>ensuring</code> @14503, <code>onError</code> @14614, <code>onExit</code> @14932, <code>forkIn</code> @19117, <code>forkScoped</code> @19296, <code>forkDetach</code> @19354.</li>
+<li><code>node_modules/effect/src/Scope.ts</code>: <code>make</code> @254, <code>provide</code> @325, <code>addFinalizerExit</code> @440, <code>addFinalizer</code> @475, <code>fork</code> @509, <code>close</code> @599, <code>closeUnsafe</code> @627, <code>use</code> @652.</li>
+<li><code>node_modules/effect/src/ScopedRef.ts</code>: <code>fromAcquire</code> @87, <code>get</code> @132, <code>make</code> @160, <code>set</code> @182.</li>
+<li><code>node_modules/effect/src/Pool.ts</code>: <code>make</code> @284, <code>get</code> @508, <code>use</code> @551.</li>
+<li>Library examples: <code>node_modules/effect/ai-docs/src/01_effect/05_resources/</code>.</li>
+</ul>
+
+<footer><a href="../index.html">All lessons</a> · Mission: <code>MISSION.md</code> · Verified against effect@4.2.1</footer>
+</main>
+</body>
+</html>

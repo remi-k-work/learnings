@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 29 — Scope is a requirement · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 29 · Resource Management</p>
+<h1><code>Scope</code> is a requirement</h1>
+<p class="muted">Goal: read the third type parameter and predict when a resource is released — without running anything.</p>
+
+<p><a href="0028-the-cleanup-that-already-exists.html">Lesson 28</a> ended on a debt: <code>acquireRelease</code> registers a finalizer "on a scope", and a scope is something you have not supplied yet. This lesson learns to read that debt in the type, and to pay it at the right boundary.</p>
+
+<h2>1. A requirement that asks for a decision</h2>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+const connection = Effect.acquireRelease(
+  openConnection,
+  (conn) =&gt; closeConnection(conn)
+)
+// Effect&lt;Connection, ConnError, Scope&gt;</code></pre>
+<p>Until now, a requirement in <code>R</code> meant "provide me a capability": <code>Database</code>, <code>Clock</code>, a config reference. <code>Scope</code> is different. It says:</p>
+<blockquote>"I have already registered a cleanup. I am waiting for someone to tell me how long I live."</blockquote>
+<div class="diagram">  acquire ──► register finalizer on the current scope
+                        │
+                        │  Scope in R  =  "unresolved lifetime"
+                        ▼
+              who closes this scope, and when?
+                        │
+        ┌───────────────┼────────────────┐
+        ▼               ▼                ▼
+  Effect.scoped    Layer.effect    Scope.provide
+  (this effect)    (the layer)     (the caller)</div>
+<p>That is why the requirement appears even though nothing failed and nothing is missing. The resource exists fine; the <em>decision</em> is missing.</p>
+
+<h2>2. Three ways to pay the debt</h2>
+<table>
+<tr><th>Eliminator</th><th>Lifetime</th><th>Where it is taught</th></tr>
+<tr><td><code>Effect.scoped(effect)</code></td><td>exactly this effect, one run</td><td>this lesson</td></tr>
+<tr><td><code>Layer.effect(Tag, make)</code></td><td>the layer — until app or runtime teardown</td><td><a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a></td></tr>
+<tr><td><code>Scope.provide(effect, scope)</code></td><td>whatever the caller decides</td><td><a href="0033-who-owns-the-lifetime.html">Lesson 33</a></td></tr>
+</table>
+<p><code>Effect.scoped</code> is the one new here, and it is the one you will reach for most: a fresh scope, opened immediately before the effect runs and closed the moment it settles.</p>
+
+<h2>3. <code>Effect.scoped</code> — lifetime equals run</h2>
+<pre><code class="language-typescript">const program = Effect.scoped(
+  Effect.gen(function*() {
+    const conn = yield* connection          // registers on the fresh scope
+    return yield* conn.query("SELECT 1")
+  })
+)
+// Effect&lt;string, ConnError&gt; — no Scope left in R</code></pre>
+<p>Its type is the whole story:</p>
+<pre><code class="language-typescript">Effect.scoped&lt;A, E, R&gt;(
+  self: Effect&lt;A, E, R&gt;
+): Effect&lt;A, E, Exclude&lt;R, Scope&gt;&gt;</code></pre>
+<p><code>Exclude&lt;R, Scope&gt;</code> is not cosmetic. It is the only way to hand a scoped effect to <code>Effect.runPromise</code>, which demands <code>Effect&lt;A, E, never&gt;</code>: the runtime will not run a program that still has unresolved lifetimes, because there would be nobody left to close them.</p>
+<p>The scope is also <strong>ambient</strong> for the duration of the block. Anything inside that asks for a scope gets this one — including a scope it did not create. Verified: an <code>acquireRelease</code> inside <code>Effect.scoped</code> registers on the inner scope even when the whole program already runs inside an outer one. The inner scope <em>shadows</em> the outer one; that is exactly what makes the boundary trustworthy.</p>
+<div class="callout"><strong>Placement rule.</strong> Put <code>Effect.scoped</code> around the <em>use</em>, not around <code>main</code>. Everything inside the block holds the resource open, so a scope wrapped around the whole program means every request-scoped resource lives until the process exits. The compiler is happy either way; only the runtime graph knows the difference.</div>
+
+<h2>4. Acquisition is uninterruptible on purpose</h2>
+<p>The window from the previous lesson — interrupt landing between "acquired" and "registered" — is closed inside the combinator. Its shape is:</p>
+<pre><code class="language-typescript">uninterruptibleMask((restore) =&gt;
+  // 1. acquire the value
+  // 2. register the finalizer for that value
+  // ... both inside one uninterruptible region
+)</code></pre>
+<p>Because of the mask, an interrupt arriving during acquisition is <em>delayed</em>: it is delivered when the region ends, after the finalizer is registered, so the release still runs. Two consequences worth carrying:</p>
+<ul>
+<li><strong>If acquisition fails, nothing is registered.</strong> There is no half-resource to clean up, so no finalizer is created. Verified: a failing <code>acquire</code> produces no <code>release</code> call at all.</li>
+<li><strong>You can opt out</strong> with <code>Effect.acquireRelease(acquire, release, { interruptible: true })</code> when acquisition itself may block indefinitely (say, a connection attempt with its own timeout). Then interruption can land mid-acquire, and a partially acquired resource is your problem to handle inside <code>acquire</code>.</li>
+</ul>
+<p>There is no <code>acquireReleaseInterruptible</code> in v4 — the option replaced it.</p>
+
+<h2>5. Release cannot fail, but it can still see everything</h2>
+<pre><code class="language-typescript">release: (value: A, exit: Exit.Exit&lt;unknown, unknown&gt;) =&gt; Effect&lt;unknown, never, R2&gt;
+//                                                        ▲            ▲
+//                                        no typed failure       its services</code></pre>
+<p>Two details hide in <code>R2</code>:</p>
+<ul>
+<li>The release's services are <strong>captured at acquisition time</strong>. The implementation provides the acquisition-time context to the finalizer when it runs. So a release may log through <code>Logger</code> or read config even though the scope later closes in a different fiber, a different context, or during shutdown.</li>
+<li>The <code>R2</code> requirement still appears in <code>acquireRelease</code>'s return type — <code>R | R2 | Scope</code> — because those services must exist when you <em>acquire</em>. They do not need to exist when the scope closes.</li>
+</ul>
+<p>And the <code>exit</code> parameter is the scope's closing exit: success, failure, or interrupt. That is how a release can commit or roll back without a separate <code>onExit</code> — more on that in <a href="0031-finalizers-with-an-exit.html">Lesson 31</a>.</p>
+
+<h2>6. The value that escapes its lifetime</h2>
+<p>Because <code>Effect.scoped</code> returns the effect's value, it is tempting to think of it as a constructor. It is not; it is a lifetime.</p>
+<pre><code class="language-typescript">const conn = yield* Effect.scoped(connection)
+yield* conn.query("SELECT 1")   // ✗ the connection is already closed</code></pre>
+<p>Verified trace: <code>acquired</code>, <code>released</code>, <code>using conn-1</code>. The block ended, the finalizer ran, and the object handed back is a closed handle. Nothing throws at the boundary; the failure appears later as "connection terminated" from a library that has no idea what you did.</p>
+<div class="callout"><strong>Symptom to recognise.</strong> "The resource works inside the function but not after it returns" is almost always a scope that ended too early. The fix is not to remove <code>Effect.scoped</code>; it is to choose an eliminator whose lifetime matches the value's intended use — a layer, a caller-owned scope, or a child scope (<a href="0033-who-owns-the-lifetime.html">Lesson 33</a>).</div>
+
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Five lifetime questions. The type tells you the answer before the runtime does.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · forgetting to close</span>You write <code>const conn = yield* connection</code> inside a plain <code>Effect.gen</code> and hand the program to <code>Effect.runPromise</code>. What happens?</summary>
+<div class="answer">
+<p>It does not compile: <code>runPromise</code> requires <code>Effect&lt;A, E, never&gt;</code>, and the program still has <code>Scope</code> in <code>R</code>. The message usually mentions a missing <code>Scope</code>.</p>
+<p>The tempting "fix" is to eliminate the scope at the root — wrap the whole program in <code>Effect.scoped</code>, or provide some scope you found. It compiles, and now every resource in the program lives until the outermost boundary. In a script that is fine; in a server it is a leak with a delayed fuse.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · nested scopes</span>An outer <code>Effect.scoped</code> is already running. Inside it, you call <code>Effect.scoped</code> again and acquire a connection there. Which scope owns it, and when is it released?</summary>
+<div class="answer">
+<p>The inner one. <code>Effect.scoped</code> installs its fresh scope as the ambient <code>Scope</code> for everything inside, shadowing the outer scope, so the finalizer lands on the inner scope and runs at the inner block's end.</p>
+<p>That shadowing is a feature: it means an inner block can never accidentally pin a resource to the outer lifetime. To deliberately acquire into the outer scope from inside, you must capture it first — <code>Effect.scope</code> before entering — which is exactly <a href="0033-who-owns-the-lifetime.html">Lesson 33</a>'s mechanism.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the escaped handle</span><code>const conn = yield* Effect.scoped(connection)</code> compiles, and <code>conn</code> is a real object. What is wrong with using it on the next line?</summary>
+<div class="answer">
+<p>Its release already ran when the <code>Effect.scoped</code> block ended. The value is structurally intact and functionally dead. Verified order: acquire, release, then your use.</p>
+<p><code>Effect.scoped</code> is the only eliminator that <em>always</em> returns a dead resource if you let the value out. Layers and caller-owned scopes exist precisely so a value can outlive the block that created it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · acquisition fails</span>The acquire step fails with <code>ConnError</code>. Does the release run — and what does the scope's finalizer list contain?</summary>
+<div class="answer">
+<p>The release does not run. Registration happens only after a successful acquire: there is no value to pass to <code>release</code>, and nothing to clean up. The effect fails with <code>ConnError</code> and the scope is left unchanged.</p>
+<p>This is why "release" is the wrong place to put your retry logic or your connection-attempt cleanup. Anything that must happen even when acquisition fails belongs inside the acquire effect itself, usually as its own <code>acquireRelease</code> one level down.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · the release needs a logger</span>The release logs through a <code>Logger</code> service, and it runs during shutdown, long after the request's fiber is done. Will it have the service?</summary>
+<div class="answer">
+<p>Yes. The acquisition-time context is captured and re-provided when the finalizer runs, so the release sees the services that were present when the resource was acquired — not whatever happens to be in scope at close time.</p>
+<p>Note how this differs from a service lookup at <em>close</em> time. Had the release been a plain <code>Effect.gen</code> executed later with no capture, it would need <code>Logger</code> in its own <code>R</code> and would fail to find it. The capture is what makes shutdown-time cleanup reliable.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Scope</code> in an effect's requirements means…</p>
+  <button class="opt">the effect has already acquired something</button>
+  <button class="opt">the runtime must create one automatically</button>
+  <button class="opt">a resource awaits a lifetime decision</button>
+  <button class="opt">the cleanup itself has already failed</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. <code>Effect.scoped</code> guarantees release happens…</p>
+  <button class="opt">when the wrapped effect settles, on any exit</button>
+  <button class="opt">only when the wrapped effect finally does succeed</button>
+  <button class="opt">when the process finally receives a shutdown signal</button>
+  <button class="opt">when the runtime garbage collector reclaims the handle</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. Acquisition runs uninterruptibly so that…</p>
+  <button class="opt">acquisition can never fail with an error</button>
+  <button class="opt">the resource is shared across all fibers</button>
+  <button class="opt">the release always receives a success exit</button>
+  <button class="opt">registration cannot be skipped by an interrupt</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. A finalizer's services are captured…</p>
+  <button class="opt">each and every time the finalizer executes</button>
+  <button class="opt">at acquisition, so shutdown still has them</button>
+  <button class="opt">when the program's root layer is built</button>
+  <button class="opt">only if the release declares no errors</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p><a href="https://effect.website/docs/v4/resource-management/scope.md">Resource Management — Scope</a> covers <code>Scope.make</code>, <code>addFinalizer</code>, <code>Effect.scoped</code>, <code>acquireRelease</code>, and merging scopes with the official examples. For the exact signatures read <code>node_modules/effect/src/Effect.ts</code> (<code>scoped</code> @14152, <code>acquireRelease</code> @14268) and <code>src/Scope.ts</code>.</p>
+<p>Next: <a href="0030-bracketing-without-a-scope.html">Lesson 30</a> removes the scope entirely for the case where the lifetime is exactly one callback.</p>
+
+<div class="callout">If "who closes this, and when?" is now automatic for you, the rest of this part is variation on that question. If not, name the signature that still looks opaque and we will trace its <code>R</code> together. The <a href="../index.html">index</a> lists every lesson.</div>
+
+<footer>Lesson 29 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

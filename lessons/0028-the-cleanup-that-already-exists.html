@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 28 — The cleanup that already exists · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 28 · Resource Management</p>
+<h1>The cleanup that already exists</h1>
+<p class="muted">Goal: separate cleanup tied to an <em>effect</em> from cleanup tied to a <em>value's lifetime</em> — and see exactly which guarantee you are missing when a resource leaks.</p>
+
+<p>Part I treated resources as a detail of layers: <a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a> asked "who closes the pool?" and answered "whoever owns the layer's scope." That was enough while every resource was born inside a layer. This part makes resource lifetime its own subject, starting with the tools you already have in your hands — the ones that mirror <code>try</code>/<code>finally</code>.</p>
+
+<h2>1. Every effect has exactly one ending</h2>
+<div class="diagram">             ┌── succeeds ──► a value
+  starts ────┼── fails ─────► a typed error
+             └── interrupted ─► a fiber id
+                    │
+                    └──► a finalizer may run on any of the three</div>
+<p>A <code>try</code>/<code>finally</code> in JavaScript covers success and exceptions almost by accident: the <code>finally</code> block runs when the stack unwinds. Interruption is the case the language has no syntax for — and it is exactly the case a long-running server hits at shutdown. Effect's cleanup combinators cover all three endings by construction.</p>
+
+<h2>2. <code>ensuring</code> — a finalizer that ignores the verdict</h2>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+const task = Effect.gen(function*() {
+  yield* Effect.logInfo("working")
+  return "result"
+})
+
+const withCleanup = task.pipe(
+  Effect.ensuring(Effect.logInfo("cleanup ran"))
+)
+// Effect&lt;string, never, never&gt; — the cleanup adds no requirement of its own here</code></pre>
+<p>The finalizer runs whether <code>task</code> succeeds, fails, or is interrupted, and it runs in an <strong>uninterruptible</strong> region: an interrupt arriving during cleanup waits for cleanup to finish. That is the property you want for "release the lock" — a lock released halfway is worse than one released late.</p>
+<p>Its type is stricter than it looks:</p>
+<pre><code class="language-typescript">Effect.ensuring&lt;A, E, R, X, R1&gt;(
+  self: Effect&lt;A, E, R&gt;,
+  finalizer: Effect&lt;X, never, R1&gt;
+): Effect&lt;A, E, R1 | R&gt;
+//                     ▲
+//        the cleanup cannot fail with a typed error</code></pre>
+<p>Why force <code>never</code>? Because a cleanup that can fail leaves you with an unanswered question: does the failure replace the original result, travel beside it, or vanish? <code>ensuring</code> refuses to guess. You must resolve the cleanup's errors inside the cleanup (log them, count them) before attaching it. A <em>defect</em> can still escape at runtime — the type constrains the typed channel, not reality — and it will turn a successful effect into a failure.</p>
+<p>One more condition, easy to miss: the finalizer runs only if the effect <em>starts</em>. An effect that is interrupted before its first instruction never reaches the registration, so there is nothing to run.</p>
+
+<h2>3. <code>onExit</code> — the same cleanup, with the verdict</h2>
+<p>Sometimes cleanup is not uniform: a transaction commits on success and rolls back on failure; a connection logs a clean close or a dropped one. <code>onExit</code> hands you the <code>Exit</code> so the cleanup can branch.</p>
+<pre><code class="language-typescript">import { Effect, Exit } from "effect"
+
+task.pipe(
+  Effect.onExit((exit) =>
+    Effect.logInfo(
+      Exit.isSuccess(exit)
+        ? `closed after success (${exit.value})`
+        : "closed after failure or interruption"
+    )
+  )
+)</code></pre>
+<p>Two differences from <code>ensuring</code>, both in the signature:</p>
+<ul>
+<li>The cleanup receives <code>Exit.Exit&lt;A, E&gt;</code>, so it sees the value on success and the <code>Cause</code> on failure — it is the exit-aware version of <code>ensuring</code>.</li>
+<li>Its error channel is <code>E | XE</code>: an <code>onExit</code> cleanup <em>may</em> fail, and that failure joins the result. If both the body and the cleanup fail, the two causes are merged rather than one replacing the other.</li>
+</ul>
+
+<h2>4. <code>onError</code> — only when it went wrong</h2>
+<pre><code class="language-typescript">task.pipe(
+  Effect.onError((cause) => Effect.logError(`failed with ${cause}`))
+)</code></pre>
+<p><code>onError</code> receives the whole <code>Cause</code> rather than the typed error, and its cleanup must be <code>never</code>-failing. Its name invites one wrong reading: "only typed errors". It runs on <strong>interruption too</strong>, because interruption is represented as a failure cause. Verified: an interrupted fiber still runs its <code>onError</code> handler, and the interrupt still propagates afterwards — observing a failure is not recovering from it.</p>
+<table>
+<tr><th>Combinator</th><th>Runs when</th><th>Receives</th><th>Cleanup may fail?</th></tr>
+<tr><td><code>ensuring</code></td><td>any ending</td><td>nothing</td><td>no (<code>never</code>)</td></tr>
+<tr><td><code>onExit</code></td><td>any ending</td><td><code>Exit</code></td><td>yes, joins <code>E</code></td></tr>
+<tr><td><code>onError</code></td><td>failure or interrupt</td><td><code>Cause</code></td><td>no (<code>never</code>)</td></tr>
+<tr><td><code>onInterrupt</code></td><td>interrupt only</td><td>interrupting fiber ids</td><td>yes, joins <code>E</code></td></tr>
+</table>
+
+<h2>5. What these cannot promise</h2>
+<p>They guard an <em>effect</em>. A resource needs a guard that belongs to the <em>value</em>, and the difference shows up in one specific shape:</p>
+<pre><code class="language-typescript">// ✗ the guard covers the query, not the acquisition
+const program = Effect.gen(function*() {
+  const conn = yield* openConnection          // ← interrupt here
+  yield* runQuery(conn).pipe(Effect.ensuring(closeConnection(conn)))
+})</code></pre>
+<p>If the fiber is interrupted after <code>openConnection</code> returns but before <code>runQuery</code> begins, no <code>ensuring</code> has been installed yet, and the connection is never closed. The resource leaked — not because anyone forgot to write <code>close</code>, but because <strong>acquisition and registration were two separate steps</strong> and interruption landed between them.</p>
+<p>There is a second, quieter limit. The finalizer is bound to this effect's extent, so the resource cannot outlive the effect that guards it. Hand the connection to a background worker, return it from a service method, keep it for the next request — every one of those means "the guard fires too early." And with several resources you end up threading each one through a mutable variable just to reach it from the cleanup.</p>
+<div class="callout"><strong>The rule that follows.</strong> <code>ensuring</code>/<code>onExit</code>/<code>onError</code> answer "what should happen when <em>this piece of work</em> ends?" They do not answer "when should <em>this thing</em> be released?" Those are different questions, and conflating them is the origin of most leaks.</div>
+
+<h2>6. The one-line upgrade</h2>
+<pre><code class="language-typescript">const connection = Effect.acquireRelease(
+  openConnection,                              // acquire
+  (conn) =&gt; closeConnection(conn)              // release, given the value
+)
+// Effect&lt;Connection, ConnError, Scope&gt;</code></pre>
+<p><code>acquireRelease</code> closes both gaps at once: registration happens inside the same uninterruptible region as acquisition (no window), and the finalizer receives the acquired value (no bookkeeping). What it does not do is decide <em>when</em> the release runs — that is delegated to a <code>Scope</code>, which is why a new requirement appears in the type. That requirement is the subject of the next lesson.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Four endings. Predict before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the cleanup that fails</span>Your cleanup needs to report a failed close. It is a typed error, <code>CloseFailed</code>. You write <code>task.pipe(Effect.ensuring(reportCloseFailure))</code>. Does it compile — and if not, what is the compiler protecting you from?</summary>
+<div class="answer">
+<p>It does not compile. <code>ensuring</code> demands <code>Effect&lt;X, never, R1&gt;</code>, and <code>reportCloseFailure</code> has <code>CloseFailed</code> in <code>E</code>. Handle it inside the cleanup — <code>Effect.catchTag("CloseFailed", (e) =&gt; Effect.logWarning(...))</code> — and the types line up.</p>
+<p>The restriction is a design decision, not an inconvenience: a finalizer runs when the effect is already ending, so "the cleanup failed" has no natural place to go. Forcing you to decide means the answer is written down instead of discovered in production. Note the limit: a <em>defect</em> in the cleanup is not prevented by the type, and it will replace a success with a failure.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · which one gives you the value</span>You want to log the query result when the connection closes. Which combinator do you need, and what does the other one cost you if you pick it?</summary>
+<div class="answer">
+<p><code>Effect.onExit</code>, because it hands the cleanup an <code>Exit</code> — <code>Exit.isSuccess(exit)</code> guards access to the value. <code>Effect.ensuring</code> passes nothing, so you would have to close over a mutable variable and hope it was assigned.</p>
+<p>The cost of choosing <code>ensuring</code> here is not a compile error; it is a mutable variable outside the effect. That variable is the same bookkeeping <code>acquireRelease</code> exists to delete.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · an interrupted request</span>A request handler has <code>Effect.onError((cause) =&gt; Effect.logError(cause))</code> attached. The server shuts down and interrupts the request mid-flight. Does the handler log — and is the interruption swallowed?</summary>
+<div class="answer">
+<p>It logs, and the interruption is <strong>not</strong> swallowed. Interruption is a failure cause, so <code>onError</code> fires; but <code>onError</code> is an observer, not a recovery, so the interrupt continues to the fiber. Recovering from an interrupt requires something like <code>Effect.catchCause</code> — and doing that on purpose is rare, because it defeats shutdown.</p>
+<p>This is the <a href="0019-selective-recovery.html">Lesson 19</a> distinction wearing resource-management clothes: observing a failure and handling it are different operations.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the window</span>Why is the leak in section 5 not fixed by wrapping the <em>entire</em> <code>Effect.gen</code> block in <code>ensuring</code> instead of just the query?</summary>
+<div class="answer">
+<p>Wrapping the whole block does close the window — the guard is installed before the generator's first step — but it creates the opposite problem: the connection can no longer leave the block. Return it, store it on a service, hand it to a background fiber, and the finalizer fires at the block's boundary while someone else still holds it.</p>
+<p>Both failure modes come from the same fact: <code>ensuring</code> ties cleanup to an effect's extent. You need a guard tied to the value's extent, registered at the same instant the value is created. That is <code>acquireRelease</code> plus a <code>Scope</code>.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>Effect.ensuring</code> guarantees its finalizer runs…</p>
+  <button class="opt">only after a successful completion</button>
+  <button class="opt">after success, failure, or interruption</button>
+  <button class="opt">only after interruption, never success</button>
+  <button class="opt">before the body begins executing</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. <code>ensuring</code> requires a <code>never</code>-failing finalizer because…</p>
+  <button class="opt">defects are impossible inside any finalizer</button>
+  <button class="opt">finalizers must run on separate fibers</button>
+  <button class="opt">the runtime discards any finalizer failure</button>
+  <button class="opt">cleanup failure has no natural destination</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>onExit</code> differs from <code>ensuring</code> by receiving…</p>
+  <button class="opt">the exit value describing how it ended</button>
+  <button class="opt">the error only when the effect fails</button>
+  <button class="opt">the fiber identifier of the calling fiber</button>
+  <button class="opt">the scope that currently owns the finalizer</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. The leak in section 5 happens because…</p>
+  <button class="opt">the release function returned a defect</button>
+  <button class="opt">the finalizer ran twice by mistake</button>
+  <button class="opt">acquisition and registration were separate steps</button>
+  <button class="opt">interruption skipped the finalizer on purpose</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/resource-management/introduction.md">Resource Management — Introduction</a> for the official treatment of <code>ensuring</code>, <code>onExit</code>, <code>onError</code>, and <code>acquireUseRelease</code>. The API docs for <a href="https://effect.website/docs/v4/api/effect/Effect">Effect</a> state the exact generic bounds quoted above.</p>
+<p>If the layer angle still feels fuzzy, <a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a> is the prerequisite. When you want the other half of this subject — the <code>Scope</code> that <code>acquireRelease</code> asks for — continue to <a href="0029-scope-in-the-type.html">Lesson 29</a>.</p>
+
+<div class="callout">Resource cleanup rewards a precise question: <em>who owns this, and when do they let go?</em> If any of the four endings still feels uncertain, tell me which one and we will trace it together. The <a href="../index.html">index</a> has the whole course.</div>
+
+<footer>Lesson 28 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

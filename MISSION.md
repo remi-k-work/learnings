@@ -1,10 +1,10 @@
-# Mission: Effect — Services, Layers & Error Management (deep fluency)
+# Mission: Effect — Services, Layers, Errors & Resources (deep fluency)
 
 ## Why
 Learn Effect deeply — not just its API surface, but the mental models that make
-Services, Layers, and the error model click — so that dependency *and* failure
-management in Effect applications become second nature rather than a source of
-type-error whack-a-mole.
+Services, Layers, the error model, and resource lifetimes click — so that
+dependency, failure, and lifetime management in Effect applications become
+second nature rather than a source of type-error whack-a-mole and slow leaks.
 
 ## Success looks like
 
@@ -20,9 +20,16 @@ type-error whack-a-mole.
 - Choose the right recovery tool (catch / catchTag / match / retry / timeout / sandbox) deliberately — and know when *not* to recover
 - Explain expected errors vs defects vs interruption, and inspect a `Cause` at a supervision boundary
 
+**Resource Management**
+- Read `Scope` in a signature and predict who releases the resource, and when, without running code
+- Choose deliberately between effect-scoped cleanup, a bracket, a manual scope, a layer, a child scope, and a pooled checkout
+- Diagnose a leak or a use-after-release by naming the owner, rather than sprinkling `close()` calls
+- Explain pools, rotating refs (`ScopedRef`), and scoped fibers as the same lifetime question at different scales
+
 ## Constraints
 - Self-paced, lessons should be short and completable in one sitting
 - Knowledge base: local `.repos/effect` checkout (4.2.1), `node_modules/effect/ai-docs`, `_scratchpad/effect-*.md` design notes, and effect.website v4 docs
+- Resource-lifetime claims are verified by running programs (`npx tsx`), not only by reading signatures
 
 ## Out of scope
 - Effect Schema beyond `Schema.TaggedError` error modeling, Config, HTTP, Stream (for now — may be added later)

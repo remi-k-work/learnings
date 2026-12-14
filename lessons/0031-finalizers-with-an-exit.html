@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 31 — Finalizers with an exit · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 31 · Resource Management</p>
+<h1>Finalizers with an exit</h1>
+<p class="muted">Goal: register cleanup when there is no value to attach it to — and use the closing <code>Exit</code> to build a real all-or-nothing transaction.</p>
+
+<p>Every bracket so far released a value it had acquired. But plenty of cleanup has no value: a transaction opened on a connection you do not own, a global flag you set, a temp directory whose handle you passed on, a partially provisioned workspace you must undo. <code>Effect.addFinalizer</code> is the primitive underneath all of them.</p>
+
+<h2>1. Cleanup with nothing to pass</h2>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+const program = Effect.scoped(
+  Effect.gen(function*() {
+    yield* Effect.addFinalizer((exit) =&gt;
+      Effect.logInfo(`scope closing: ${exit._tag}`)
+    )
+    yield* Effect.logInfo("working")
+  })
+)</code></pre>
+<p>Its type is small but honest:</p>
+<pre><code class="language-typescript">Effect.addFinalizer&lt;R&gt;(
+  finalizer: (exit: Exit.Exit&lt;unknown, unknown&gt;) =&gt; Effect&lt;void, never, R&gt;
+): Effect&lt;void, never, R | Scope&gt;</code></pre>
+<ul>
+<li><code>Scope</code> in <code>R</code>: it registers on the current scope, exactly like <code>acquireRelease</code>.</li>
+<li>The finalizer cannot fail with a typed error — same reason as <code>ensuring</code>: there is no natural destination for "cleanup failed" once the work has already ended.</li>
+<li>It requires no value, so it is the right tool when the thing being undone is <em>state</em> rather than an object.</li>
+</ul>
+<p><code>Effect.acquireRelease(acquire, release)</code> is essentially "acquire, then <code>addFinalizerExit</code> with the value captured". When you have a value, prefer the bracket; when you only have an undo step, use <code>addFinalizer</code>.</p>
+
+<h2>2. Which exit does the finalizer see?</h2>
+<p>The <strong>scope's</strong> closing exit — the outcome of the region the scope bounds, not of the individual step that registered the finalizer.</p>
+<div class="diagram">  Effect.scoped(
+    ┌─────────────────────────────────────────┐
+    │ addFinalizer(f1)                        │
+    │ addFinalizer(f2)                        │
+    │ body  ──► success | failure | interrupt │
+    └─────────────────────────────────────────┘
+                    │
+                    ▼  scope closes with the body's Exit
+          f2(exit) → f1(exit)     reverse order</div>
+<p>So inside one scoped block, all finalizers observe the same verdict, and they run newest-first. That combination — one verdict, reverse order — is exactly the shape a rollback needs.</p>
+
+<h2>3. The all-or-nothing workspace</h2>
+<p>Suppose creating a workspace means three things that depend on each other: an object-store bucket, a search index, and a database row. If the row fails, the index and bucket must disappear. Each step is an <code>acquireRelease</code> whose release <em>commits on success and rolls back on failure</em>:</p>
+<pre><code class="language-typescript">const createWorkspace = Effect.fn("createWorkspace")(function*() {
+  const s3 = yield* S3
+  const search = yield* Search
+  const db = yield* Database
+
+  const bucket = yield* Effect.acquireRelease(
+    s3.createBucket,
+    (bucket, exit) =&gt;
+      Exit.isFailure(exit) ? s3.deleteBucket(bucket) : Effect.void
+  )
+
+  const index = yield* Effect.acquireRelease(
+    search.createIndex,
+    (index, exit) =&gt;
+      Exit.isFailure(exit) ? search.deleteIndex(index) : Effect.void
+  )
+
+  const entry = yield* Effect.acquireRelease(
+    db.createEntry(bucket, index),
+    (entry, exit) =&gt;
+      Exit.isFailure(exit) ? db.deleteEntry(entry) : Effect.void
+  )
+
+  return entry
+})
+
+const make = Effect.scoped(createWorkspace())</code></pre>
+<p>Nothing here says "transaction". The transaction emerges from three facts you already know:</p>
+<ul>
+<li>Each release receives the closing exit, so it can choose rollback over commit.</li>
+<li>Finalizers run in reverse registration order, so the index is removed before the bucket it was built on.</li>
+<li>A failed acquisition registers nothing, so a step that never completed has nothing to undo.</li>
+</ul>
+<p>Trace the failure at the database step: bucket acquired, index acquired, <code>db.createEntry</code> fails, then the index release runs and deletes, then the bucket release runs and deletes. Result: an error, and no orphans. If instead <code>search.createIndex</code> fails, only the bucket was registered — so only the bucket is removed. The unwinding order is always the reverse of what actually succeeded, which is precisely why the rollback is correct without any explicit bookkeeping.</p>
+
+<h2>4. Cancellation is a failure too</h2>
+<p><code>Exit.isFailure</code> is true for interruption as well as typed failure. So a workspace creation that is cancelled mid-provision rolls back — almost always what you want: a half-built tenant is worse than no tenant.</p>
+<p>But note what the <code>Exit</code> does <em>not</em> tell you: whether the failure was a typed error, a defect, or an interrupt. If a release must distinguish them, inspect the cause — <code>Cause.hasInterrupts(exit.cause)</code> — rather than assuming. A "keep partial work on cancel" policy is a deliberate exception you have to write; it is never the default.</p>
+<div class="callout"><strong>The pattern's name.</strong> This is a <em>compensating transaction</em>, not a database transaction: there is no isolation and no atomic commit, only ordered undo. It is the right tool for cross-system provisioning, where the systems cannot share a transaction and the only guarantee available is "if we stop, we put it back."</div>
+
+<h2>5. Late registration is not a silent leak</h2>
+<p>What if you register a finalizer on a scope that is already closed? The intuitive answer — "it is ignored, the scope is dead" — is wrong. It runs <strong>immediately</strong>, with the exit the scope was closed with.</p>
+<pre><code class="language-typescript">const scope = yield* Scope.make()
+yield* Scope.close(scope, Exit.void)
+
+yield* Effect.acquireRelease(
+  Effect.sync(() =&gt; events.push("acquired")),
+  () =&gt; Effect.sync(() =&gt; events.push("released"))
+).pipe(Scope.provide(scope))
+// events: ["acquired", "released"] — released right away</code></pre>
+<p>Verified. The design is defensive: any code path that reaches registration after the deadline still gets its cleanup, so a lost race cannot leak. It also means a closed scope is not an error you must check for — it is a scope that immediately fulfils every request.</p>
+
+<h2>6. Registration captures the services</h2>
+<p>Like <code>acquireRelease</code>'s release, the finalizer's requirements are captured <em>at registration time</em>. The finalizer can log, read config, or call an undo API through services that will be gone by the time the scope closes, because the context travels with the finalizer. This is what makes shutdown-time cleanup possible at all.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · three steps, one failure</span>A workspace creates bucket, then index, then row. The index creation fails. Which compensations run, and in what order?</summary>
+<div class="answer">
+<p>Only the bucket's. The index acquisition failed, so no index finalizer was registered; the row was never attempted. The bucket release observes the failure and deletes the bucket.</p>
+<p>The general rule: the finalizer list at failure time is exactly the list of <em>successful</em> acquisitions, and it unwinds in reverse. You never have to track "how far did we get" — the scope already does.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · a rollback that throws</span>The index rollback defects. Does the bucket rollback still run, and what does the caller see?</summary>
+<div class="answer">
+<p>The bucket rollback still runs: one failing finalizer does not stop the others. The scope collects every finalizer failure into a single combined <code>Cause</code>, and the original failure plus that cause are merged.</p>
+<p>That is <a href="0032-scopes-by-hand.html">Lesson 32</a>'s core guarantee. For now, the practical consequence: your compensations are independent — a broken one costs you its own cleanup, not everybody else's.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the cancelled provisioning</span>A user closes the tab while the workspace is being provisioned, and the request fiber is interrupted after the bucket and index were created. Do they get deleted?</summary>
+<div class="answer">
+<p>Yes. Interruption is a failure exit, <code>Exit.isFailure(exit)</code> is true, and both releases roll back — newest first, index then bucket.</p>
+<p>If you wanted the opposite ("keep what was built, the next request will finish it"), the release would have to check <code>Cause.hasInterrupts(exit.cause)</code> and commit instead. That is a policy decision, and it should be written where the release is defined, not discovered later.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · after the close</span>You close a scope, then run code that acquires a resource into it. Is the resource left open?</summary>
+<div class="answer">
+<p>No. Registering on a closed scope runs the finalizer immediately with the stored exit. Verified: the acquire runs, then the release runs right away.</p>
+<p>This removes a whole class of race conditions. A shutdown signal that lands while a request is acquiring cannot create an orphan: the acquisition succeeds, but its cleanup is scheduled at once. The same applies to <code>Effect.addFinalizer</code> and to <code>Scope.fork</code> from a closed parent.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · addFinalizer or acquireRelease?</span>You open a transaction on a pooled connection owned by the pool, and you must commit or roll back it. Is this a job for <code>acquireRelease</code> or <code>addFinalizer</code>?</summary>
+<div class="answer">
+<p><code>addFinalizer</code>, or more precisely the <code>Exit</code>-aware equivalent you get from <code>Scope.addFinalizerExit</code>. You did not acquire the connection — the pool owns it — so there is no value whose release you control. What you must undo is a <em>state</em> on that connection.</p>
+<p>Attaching a release to the connection with <code>acquireRelease</code> would be worse than wrong: the pool would get its connection back either closed or double-released. Use the primitive that matches what you own.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>addFinalizer</code> is the right tool when…</p>
+  <button class="opt">you acquired a value that needs closing</button>
+  <button class="opt">the cleanup must be able to fail</button>
+  <button class="opt">the undo step has no acquired value</button>
+  <button class="opt">the resource must outlive the whole process</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. The finalizer's <code>exit</code> parameter is…</p>
+  <button class="opt">the exit of the scope being closed</button>
+  <button class="opt">the exit of the registration call itself</button>
+  <button class="opt">always a success, just to be safe</button>
+  <button class="opt">the exit of the previously run finalizer</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. The workspace transaction works because finalizers…</p>
+  <button class="opt">run in registration order, oldest first</button>
+  <button class="opt">are retried until they all succeed</button>
+  <button class="opt">share a single mutable rollback log</button>
+  <button class="opt">run newest-first and see the exit</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. Registering on an already-closed scope…</p>
+  <button class="opt">silently drops the finalizer, never running it</button>
+  <button class="opt">runs it immediately with the stored exit</button>
+  <button class="opt">reopens the scope for one more use</button>
+  <button class="opt">raises a defect about a closed scope</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>The introduction's "Example Pattern: Sequencing Operations" in <a href="https://effect.website/docs/v4/resource-management/introduction.md">Resource Management — Introduction</a> is the official version of the workspace transaction, including the failure-case table output. The <code>Scope</code> page covers <code>addFinalizer</code> and <code>Scope.addFinalizerExit</code> directly.</p>
+<p>Next: <a href="0032-scopes-by-hand.html">Lesson 32</a> opens the scope itself — <code>make</code>, <code>close</code>, ordering strategies, and what happens when finalizers fail.</p>
+
+<div class="callout">If you can now read a provisioning flow and see its compensations, you have the pattern. If the "one verdict, reverse order" rule still feels abstract, re-run the workspace with a failure at each of the three steps and predict the trace first. The <a href="../index.html">index</a> has every lesson.</div>
+
+<footer>Lesson 31 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

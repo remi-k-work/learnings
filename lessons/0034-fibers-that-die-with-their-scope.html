@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 34 — Fibers that die with their scope · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 34 · Resource Management</p>
+<h1>Fibers that die with their scope</h1>
+<p class="muted">Goal: treat a background fiber as a resource — acquired by forking, released by interrupting — and never leave one running against a resource that has already been released.</p>
+
+<p>A heartbeat loop, a queue consumer, a metrics flusher, a websocket reader: each is a fiber that should live exactly as long as the thing it serves. That is a lifetime question, and by now you know what a lifetime question needs — an owner. Scopes can own fibers.</p>
+
+<h2>1. The missing half of the resource model</h2>
+<div class="diagram">  resource:  acquire ─────────── use ─────────── release
+  fiber:     fork ────────────── runs ────────── interrupt
+                 │                                  │
+                 └──── both are "something that must be stopped"</div>
+<p>A fiber is not an object with a <code>close()</code>, but it has the same shape: starting it is an acquisition, and stopping it is a release. Effect makes that literal with two operators that register the fiber on a scope.</p>
+
+<h2>2. <code>forkScoped</code> — the fiber lives as long as the scope</h2>
+<pre><code class="language-typescript">const program = Effect.scoped(
+  Effect.gen(function*() {
+    const heartbeat = yield* Effect.gen(function*() {
+      while (true) {
+        yield* Effect.sleep("5 seconds")
+        yield* Effect.logInfo("heartbeat")
+      }
+    }).pipe(Effect.forkScoped)
+
+    yield* mainWork
+  })
+) // heartbeat interrupted when the block ends</code></pre>
+<p><code>forkScoped</code> requires a <code>Scope</code> and registers the fiber on it. When the scope closes, the fiber is interrupted — and, as <a href="0033-who-owns-the-lifetime.html">Lesson 33</a> established for every registration, the close waits for that interruption to finish, including its finalizers. Verified with a slow cleanup: the scope's close did not return until the fiber's <code>ensuring</code> block completed.</p>
+<p>Two practical notes:</p>
+<ul>
+<li>The fiber starts deferred unless you pass <code>{ startImmediately: true }</code>. Deferred start is what you want when the fork happens during layer construction, before the work it depends on is ready.</li>
+<li>Because the fiber is registered on the ambient scope, an inner <code>Effect.scoped</code> can own a short-lived worker while the outer scope owns the daemon — the same shadowing rule from <a href="0029-scope-in-the-type.html">Lesson 29</a>.</li>
+</ul>
+
+<h2>3. <code>forkIn</code> — an explicit owner</h2>
+<pre><code class="language-typescript">Effect.forkIn(effect, scope, options?)</code></pre>
+<p>Same idea with the scope named explicitly instead of taken from context. It is the tool for the split-lifetime pattern: create a child scope (<code>Scope.fork</code>), fork the worker into it, and close that child when the unit of work finishes. The fiber is interrupted by whichever closes first, and closing from another fiber waits for completion — including finalizers.</p>
+<p>One consequence of that ownership: the scope owns the fiber, not the forker. The fiber can outlive the effect that forked it, which is exactly why <code>forkIn</code> is the right tool for handoffs and the wrong tool for "fire and forget".</p>
+
+<h2>4. The canonical shape: a daemon in a layer</h2>
+<p>The most common production form combines a layer (which owns an application-lifetime scope) with <code>forkScoped</code>:</p>
+<pre><code class="language-typescript">import { Effect, Layer } from "effect"
+
+const Heartbeat = Layer.effectDiscard(
+  Effect.gen(function*() {
+    yield* Effect.gen(function*() {
+      while (true) {
+        yield* Effect.sleep("5 seconds")
+        yield* Effect.logInfo("heartbeat")
+      }
+    }).pipe(
+      Effect.onInterrupt(() => Effect.logInfo("heartbeat stopped: layer closed")),
+      Effect.forkScoped({ startImmediately: true })
+    )
+  })
+)</code></pre>
+<p><code>Layer.effectDiscard</code> is the constructor for "a layer with side effects and no service". Its scope is the application's, so the heartbeat starts when the app layer is built and stops when the app is torn down. This is the resource-management counterpart of <a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a>: the layer owns the lifetime, <code>forkScoped</code> registers the fiber in it, and shutdown needs no extra code.</p>
+<div class="callout"><strong>Why <code>effectDiscard</code> and not a service?</strong> A background task usually has no interface to call. Giving it a service tag would invite someone to depend on it, when the only contract is "it runs while the app runs". If other code genuinely needs to interact with the worker, produce a service that exposes a queue or a handle — but keep the fiber itself owned by the layer.</div>
+
+<h2>5. <code>forkDetach</code> — the one that outlives its owner</h2>
+<pre><code class="language-typescript">yield* work.pipe(Effect.forkDetach)   // not interrupted when the scope closes</code></pre>
+<p>v4 renamed the v3 <code>forkDaemon</code> to <code>forkDetach</code>. It deliberately breaks the link: the fiber survives the scope, the request, and the forker. That is occasionally exactly right (a fire-and-forget audit write) and often a use-after-release bug:</p>
+<div class="diagram">  scope closes ──► resource released
+                        ▲
+                        │  still using it
+  detached fiber ───────┘   (nobody interrupts it)</div>
+<p>If a detached fiber holds a pooled connection, a temp directory, or a client from a <code>ScopedRef</code>, the scope will release that resource at shutdown while the fiber keeps going. The failure is nondeterministic and looks like a library bug. The rule: a detached fiber may only touch resources whose lifetime is at least as long as its own — typically none, unless they are process-wide.</p>
+<p>When you do need work to outlive its parent, the safer shape is a forked <em>child scope</em> plus <code>forkIn</code>: the fiber is still bounded by something you can close deliberately.</p>
+
+<h2>6. Two failure modes worth naming</h2>
+<table>
+<tr><th>Symptom</th><th>Cause</th><th>Fix</th></tr>
+<tr><td>Shutdown hangs</td><td>a scoped fiber ignores interruption or has an unbounded finalizer</td><td>make cleanup bounded; never loop forever in a finalizer</td></tr>
+<tr><td>"Resource closed while in use"</td><td>a detached fiber outlived the resource's scope</td><td><code>forkScoped</code>/<code>forkIn</code>, or give the fiber its own child scope</td></tr>
+</table>
+<p>Both come from the same question as every other lesson in this part: <em>who owns this, and when do they let go?</em> A fiber is just another thing that needs an owner.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the fiber that never starts</span>You fork a worker with <code>Effect.forkScoped</code> and immediately close the scope. The worker had an <code>ensuring</code> cleanup. Did it run?</summary>
+<div class="answer">
+<p>Probably not — the fork starts deferred by default, so the fiber may never have begun executing. An effect that never starts never registers its finalizers (<a href="0028-the-cleanup-that-already-exists.html">Lesson 28</a>), and interrupting a fiber that has not started prevents it from starting.</p>
+<p>If the worker must begin immediately — a listener that has to be attached before the rest of the code proceeds — pass <code>{ startImmediately: true }</code> and, if readiness matters, handshake with a <code>Deferred</code> rather than sleeping.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · shutdown timing</span>A scoped fiber's cleanup sleeps for two seconds. The scope closes. Does <code>Scope.close</code> return before or after those two seconds?</summary>
+<div class="answer">
+<p>After. Closing the scope interrupts the fiber and waits for it to finish, finalizers included. Verified: the close returned only after the fiber's cleanup completed.</p>
+<p>That is the guarantee that makes shutdown correct, and the reason an unbounded cleanup turns into a hung shutdown. Bound your cleanup, or the runtime will faithfully wait forever.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · detached and pooled</span>A request handler checks out a pooled connection, passes it to work forked with <code>forkDetach</code>, and returns. The request's scope closes. What does the detached work see?</summary>
+<div class="answer">
+<p>A connection that has been returned to the pool — or handed to another borrower. The pool's checkout ended with the request scope, but the fiber was detached, so nothing interrupted it. It now uses an item it no longer owns; with concurrency 1 that can mean two fibers on one connection.</p>
+<p>This is the archetypal use-after-release. The fix is not "keep the connection alive longer" in the abstract: it is to give the fiber a lifetime (<code>forkScoped</code> into the request scope, or a child scope that outlives the handler) so that the connection and the fiber end together.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · layer or service?</span>You have a metrics flusher that runs every ten seconds and needs no callers. Should it be a <code>Context.Service</code> with a background fiber inside, or a <code>Layer.effectDiscard</code>?</summary>
+<div class="answer">
+<p><code>Layer.effectDiscard</code> — unless callers must interact with it. If the only contract is "it runs while the app runs", a service tag invents an interface nobody calls and invites dependencies on something that is really a lifecycle.</p>
+<p>If callers need to enqueue metrics, expose a service whose methods write to a queue, and keep the flusher fiber owned by the layer's scope. Behaviour and lifetime are separate decisions.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · whose scope?</span>Inside a request handler you fork a worker with <code>forkScoped</code>. The handler itself runs under the server's application scope, not inside an <code>Effect.scoped</code> per request. When does the worker stop?</summary>
+<div class="answer">
+<p>At application shutdown — the ambient scope is the server's, so the worker registers there, not per request. Every request leaks one long-lived worker.</p>
+<p>This is <a href="0033-who-owns-the-lifetime.html">Lesson 33</a>'s daemon-loop trap applied to fibers: "scoped" only means "scoped to whatever is ambient". If the worker should end with the request, the handler must open a per-request boundary, or the framework must provide one.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="3">
+  <p class="q">1. <code>Effect.forkScoped</code> ties the fiber's life to…</p>
+  <button class="opt">the fiber that performed the fork</button>
+  <button class="opt">the process's own main runtime only</button>
+  <button class="opt">the next garbage collection cycle only</button>
+  <button class="opt">the ambient scope that owns it</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. Closing a scope that owns a running fiber…</p>
+  <button class="opt">returns before the fiber cleans up</button>
+  <button class="opt">interrupts it and waits for finalizers</button>
+  <button class="opt">leaves it running until process exit</button>
+  <button class="opt">detaches it automatically to avoid delay</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>Layer.effectDiscard</code> is preferred for a flusher because…</p>
+  <button class="opt">it owns a lifetime without inventing services</button>
+  <button class="opt">it runs outside the whole application's scope</button>
+  <button class="opt">it prevents the fiber from being interrupted</button>
+  <button class="opt">it gives callers a typed fiber handle</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. <code>forkDetach</code> is dangerous mainly because…</p>
+  <button class="opt">it cannot be interrupted by anyone at all</button>
+  <button class="opt">it always runs on a separate thread pool</button>
+  <button class="opt">it can outlive the resources it still uses</button>
+  <button class="opt">it duplicates the parent fiber's own private scope</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>The library's own example is <a href="https://github.com/Effect-TS/effect/blob/main/packages/effect/ai-docs/src/01_effect/05_resources/20_layer-side-effects.ts"><code>ai-docs/.../05_resources/20_layer-side-effects.ts</code></a>, which is the <code>Layer.effectDiscard</code> + <code>forkScoped</code> pattern in full. For the operators, see <code>node_modules/effect/src/Effect.ts</code> (<code>forkScoped</code> @19296, <code>forkIn</code> @19117, <code>forkDetach</code> @19354).</p>
+<p>Next: <a href="0035-rotating-a-resource.html">Lesson 35</a> replaces a resource while readers keep reading — <code>ScopedRef</code>.</p>
+
+<div class="callout">"Start a background task" is a lifetime decision in disguise. If you can say what should stop it, you have already chosen the operator. If you cannot, that is the bug. The <a href="../index.html">index</a> has every lesson.</div>
+
+<footer>Lesson 34 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

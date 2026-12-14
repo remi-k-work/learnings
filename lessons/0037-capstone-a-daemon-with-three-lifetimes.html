@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 37 — Capstone: three lifetimes, one daemon · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 37 · Capstone</p>
+<h1>Three lifetimes, one daemon</h1>
+<p class="muted">Goal: watch the whole part converge — one worker whose resources live at three different scales, with a finalizer trace you can predict before running it.</p>
+
+<p><a href="0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a> closed Part I and <a href="0027-capstone-one-endpoint-every-failure.html">Lesson 27</a> closed Part II by combining what was already taught. This closes Part III the same way. One daemon — a job worker — holds resources at <strong>three scales at once</strong>: the application (pool, rotating client), the job (temp directory, heartbeat, all-or-nothing provisioning), and the borrow (one pooled connection per query). Every lesson from 28 to 36 appears as a lifetime decision, and nothing here is new.</p>
+
+<h2>1. The shape</h2>
+<div class="diagram">  AppLive — application scope                        (Lessons 10, 29, 34)
+    │
+    ├── Database.layer ──► Pool&lt;Connection&gt;          (36)
+    │                        └── checkout per query  (36)
+    │
+    ├── SignedClient.layer ──► ScopedRef&lt;Client&gt;     (35)
+    │        └── refresh fiber ─┘  (rotates, releases old)
+    │
+    └── Worker (effectDiscard) ──► forkScoped       (34)
+             │
+             └── per job: Effect.scoped              (33)
+                   ├── temp dir        acquireRelease (29)
+                   ├── heartbeat      forkScoped      (34)
+                   ├── bucket         rollback on fail (31)
+                   ├── index          rollback on fail (31)
+                   └── db insert      Pool.use         (36)
+</div>
+<p>Read it as three questions with three answers. <em>What lives as long as the process?</em> The pool and the rotating client. <em>What lives as long as one job?</em> The temp directory, the heartbeat, and the partially provisioned workspace. <em>What lives as long as one query?</em> A single pooled connection. A daemon that gets these boundaries right has no leaks and no use-after-release; one that gets them wrong has both and usually blames the library.</p>
+
+<h2>2. The code</h2>
+<p>External collaborators (<code>openConnection</code>, <code>makeClient</code>, <code>makeTempDir</code>, <code>nextJob</code>, and the <code>BlobStore</code>/<code>Search</code> services) are stubs: the wiring is real, the I/O is not. Read it for the lifetimes, not the SQL.</p>
+<pre><code class="language-typescript">import { Context, Effect, Exit, Layer, Pool, ScopedRef, Schema } from "effect"
+
+/* ── 1. Error vocabulary (Part II, unchanged) ──────────────────────── */
+
+class StoreError extends Schema.TaggedError&lt;StoreError&gt;()("StoreError", {
+  message: Schema.String
+}) {}
+
+class QueryError extends Schema.TaggedError&lt;QueryError&gt;()("QueryError", {
+  message: Schema.String
+}) {}
+
+/* ── 2. Application-lifetime resources ─────────────────────────────── */
+
+class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;Row&gt;, QueryError&gt;
+}&gt;()("app/Database", {
+  make: Effect.gen(function*() {
+    // One pool for the whole application. Owned by the layer scope.
+    const pool = yield* Pool.make({
+      acquire: openConnection,
+      size: 8
+    })
+
+    // Every query is a borrow: the checkout ends with the callback. (Lesson 36)
+    const query = Effect.fn("Database.query")(function*(sql: string) {
+      return yield* Pool.use(pool, (conn) =&gt; conn.query(sql))
+    })
+
+    return { query }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+class SignedClient extends Context.Service&lt;SignedClient, {
+  readonly current: Effect.Effect&lt;Client&gt;
+}&gt;()("app/SignedClient", {
+  make: Effect.gen(function*() {
+    // The initial client owns resources; fromAcquire tracks them. (Lesson 35)
+    const ref = yield* ScopedRef.fromAcquire(makeClient())
+
+    // Refresh fiber owned by the layer scope: interrupted at shutdown. (Lesson 34)
+    yield* Effect.gen(function*() {
+      while (true) {
+        yield* Effect.sleep("55 minutes")
+        yield* ScopedRef.set(ref, makeClient())   // acquire new, then release old
+      }
+    }).pipe(Effect.forkScoped)
+
+    return { current: ScopedRef.get(ref) }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}
+
+/* ── 3. One job, one lifetime ──────────────────────────────────────── */
+
+const provisionJob = Effect.fn("provisionJob")(function*(job: Job) {
+  const store = yield* BlobStore
+  const search = yield* Search
+  const db = yield* Database
+
+  // Job-scoped scratch space. Released when the job's scope closes. (Lesson 29)
+  const dir = yield* Effect.acquireRelease(
+    makeTempDir(job.id),
+    (dir) =&gt; removeTempDir(dir)
+  )
+
+  // Heartbeat bound to the job scope, started immediately. (Lesson 34)
+  // Registered AFTER the temp dir, so it is interrupted BEFORE the dir is removed.
+  yield* Effect.gen(function*() {
+    while (true) {
+      yield* Effect.sleep("30 seconds")
+      yield* Effect.logInfo(`job ${job.id} alive`)
+    }
+  }).pipe(Effect.forkScoped({ startImmediately: true }))
+
+  // All-or-nothing provisioning: release rolls back only on failure. (Lesson 31)
+  const bucket = yield* Effect.acquireRelease(
+    store.createBucket(job.tenant),
+    (bucket, exit) =&gt;
+      Exit.isFailure(exit) ? store.deleteBucket(bucket) : Effect.void
+  )
+
+  const index = yield* Effect.acquireRelease(
+    search.createIndex(job.tenant, dir),
+    (index, exit) =&gt;
+      Exit.isFailure(exit) ? search.deleteIndex(index) : Effect.void
+  )
+
+  return yield* db.query(`INSERT INTO jobs (id, tenant) VALUES ('${job.id}', '${job.tenant}')`)
+})
+// Effect&lt;void, StoreError | QueryError, BlobStore | Search | Database | Scope&gt;
+
+/* ── 4. The worker: one scope per job ──────────────────────────────── */
+
+const Worker = Layer.effectDiscard(
+  Effect.gen(function*() {
+    yield* Effect.gen(function*() {
+      while (true) {
+        const job = yield* nextJob
+        // Per-job scope: releases the dir, stops the heartbeat, rolls back.
+        yield* Effect.scoped(provisionJob(job))   // (Lesson 33)
+      }
+    }).pipe(Effect.forkScoped)                    // owned by the app scope
+  })
+)
+
+/* ── 5. Wiring ─────────────────────────────────────────────────────── */
+
+export const AppLive = Layer.merge(
+  Worker,
+  Layer.mergeAll(
+    BlobStore.layer,
+    Search.layer,
+    Database.layer,
+    SignedClient.layer
+  )
+)
+
+// Layer.launch(AppLive) — shutdown closes the app scope:
+// worker interrupted → current jobs' scopes close → pool and client released.</code></pre>
+
+<h2>3. Trace one job</h2>
+<p>Suppose the database insert fails. Nothing in the code says "clean up"; every line already describes a lifetime, so the trace is determined:</p>
+<pre><code class="language-typescript">acquire temp dir
+fork heartbeat
+acquire bucket
+acquire index
+db insert fails
+
+release index    → Exit.isFailure → delete index
+release bucket   → Exit.isFailure → delete bucket
+interrupt heartbeat
+remove temp dir</code></pre>
+<p>Three observations, each from a different lesson:</p>
+<ul>
+<li><strong>The job's finalizers run newest-first.</strong> The heartbeat was registered after the temp dir, so it stops before the directory disappears — which is exactly the ordering you need if the heartbeat is writing into that directory. (<a href="0032-scopes-by-hand.html">Lesson 32</a>)</li>
+<li><strong>Rollback is conditional on the exit.</strong> On success the same two finalizers see a success exit and do nothing; the provisioned workspace is committed. One bracket, two behaviours. (<a href="0031-finalizers-with-an-exit.html">Lesson 31</a>)</li>
+<li><strong>An interrupt produces the same trace.</strong> Shutdown mid-job is a failure exit, so the index and bucket roll back and the temp dir is removed. The only way to keep partial work is to write that exception explicitly. (<a href="0031-finalizers-with-an-exit.html">Lesson 31</a> §4)</li>
+</ul>
+
+<h2>4. What the compiler checks, and what only you can</h2>
+<ul>
+<li><strong>Checked: the pool has an owner.</strong> <code>Pool.make</code> leaves <code>Scope</code> in <code>R</code>; <code>Layer.effect</code> absorbs it. Move the pool creation into <code>provisionJob</code> and it still compiles — the job scope now owns it, and you rebuild a pool per job. The type never says "this is the wrong scale."</li>
+<li><strong>Checked: the client has an owner.</strong> <code>ScopedRef.fromAcquire</code> requires a scope; the layer provides one. What is not checked is whether <code>current</code> is read <em>per use</em> or captured once — a captured client silently survives a rotation with a dead token.</li>
+<li><strong>Not checked: per-job scope.</strong> Delete <code>Effect.scoped</code> from the worker and everything compiles. Every temp dir then lands on the application scope and lives until shutdown: the daemon-loop leak from <a href="0033-who-owns-the-lifetime.html">Lesson 33</a>.</li>
+<li><strong>Not checked: detached fibers.</strong> Change <code>forkScoped</code> to <code>forkDetach</code> and the heartbeat outlives the job, possibly logging into a removed directory. No type changes. (<a href="0034-fibers-that-die-with-their-scope.html">Lesson 34</a>)</li>
+<li><strong>Not checked: checkout escape.</strong> Replace <code>Pool.use</code> with <code>Effect.scoped(Pool.get(pool))</code> and the connection is returned before the query runs — still typechecks, now unsafe. (<a href="0036-borrowed-not-owned.html">Lesson 36</a>)</li>
+</ul>
+<p>The division is the same one the error half taught: <strong>the compiler checks the vocabulary; you check the placement.</strong> Here the vocabulary is <code>Scope</code> in <code>R</code>, and the placement is which scope you hand it to.</p>
+
+<h2>5. The whole arc on one screen</h2>
+<table>
+<tr><th>Lesson</th><th>The one thing it added</th></tr>
+<tr><td>28</td><td>Cleanup tied to an <em>effect</em> (<code>ensuring</code>/<code>onExit</code>/<code>onError</code>) is not cleanup tied to a <em>value</em></td></tr>
+<tr><td>29</td><td><code>Scope</code> in <code>R</code> is an unresolved lifetime; <code>Effect.scoped</code> resolves it at a block</td></tr>
+<tr><td>30</td><td><code>acquireUseRelease</code> brackets without a scope; its release sees the use exit and may fail</td></tr>
+<tr><td>31</td><td><code>addFinalizer</code> cleans up state, not values; the closing exit makes rollback possible</td></tr>
+<tr><td>32</td><td>Manual scopes: reverse order, strategies, all finalizers run, second close does not wait</td></tr>
+<tr><td>33</td><td>Choose the owner: <code>provide</code>, <code>use</code>, <code>fork</code>, and a scope per job</td></tr>
+<tr><td>34</td><td>A fiber is a resource: <code>forkScoped</code> for ownership, <code>forkDetach</code> for danger</td></tr>
+<tr><td>35</td><td><code>ScopedRef</code> rotates a value by acquiring before releasing</td></tr>
+<tr><td>36</td><td>A pool owns items; a checkout is a shorter lifetime that must not escape</td></tr>
+<tr><td>37</td><td>Combine: three lifetimes in one daemon</td></tr>
+</table>
+<p>That is the arc: <em>effect-scoped cleanup → value-scoped cleanup → one-shot brackets → exit-aware rollback → manual scopes → ownership → fibers → rotation → pooling → <strong>combine</strong></em>. The skill it builds is the mission's: read a program and answer "when is this released?" without running it.</p>
+
+<h2>6. Drills — five interactions</h2>
+<p>Each card breaks something that still compiles. Predict the consequence before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the pool that rebuilds itself</span>A reviewer moves <code>Pool.make</code> from <code>Database.layer</code> into <code>provisionJob</code>, still inside <code>Pool.use</code>. Does anything fail? What is the actual cost?</summary>
+<div class="answer">
+<p>Nothing fails. <code>Pool.make</code> needs a scope, and the job's scope is right there; <code>Pool.use</code> still works. The program is correct and pointless: every job builds up to eight connections and tears them down, so the pool provides no reuse and the database sees connection churn proportional to job rate.</p>
+<p>This is the capstone's version of "the type checks the vocabulary, not the scale". Pooling is a statement that acquisition is expensive <em>relative to the work</em>; per-job pooling says the opposite.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the missing per-job scope</span>You delete <code>Effect.scoped</code> from the worker, leaving <code>yield* provisionJob(job)</code>. The job still succeeds. Where do the temp directories go?</summary>
+<div class="answer">
+<p>They register on the application scope — the ambient one — so they are released only at shutdown. A month-long daemon accumulates one directory per job. The heartbeat, forked with <code>forkScoped</code>, also registers there and accumulates one fiber per job.</p>
+<p>The failure is invisible in tests and in types. It is the single most common real leak in Effect daemons, and it is why "I used <code>acquireRelease</code>" is not a complete answer to "where is the leak?".</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · detaching the heartbeat</span><code>forkScoped</code> becomes <code>forkDetach</code> for the job heartbeat. The job fails and its scope closes. What happens to the heartbeat, and why is that worse than a leaked fiber?</summary>
+<div class="answer">
+<p>It keeps running — and its loop still references the job's temp directory, which the job scope just removed. So the leak is not only a fiber: it is a fiber doing work against a path that no longer exists, logging errors that look like filesystem bugs.</p>
+<p>This is use-after-release, the same shape as a detached fiber holding a pooled connection. A fiber may only touch resources whose lifetime is at least its own; detaching breaks that invariant unless nothing is shared.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the captured client</span>Instead of <code>signed.current</code> per request, the job does <code>const client = yield* signed.current</code> once at the top and uses it for an hour-long job. A rotation happens mid-job. What does the job use?</summary>
+<div class="answer">
+<p>The old client. <code>ScopedRef</code> swaps the ref's current generation and releases the old one, but a captured reference is just a value — it does not update. If the old generation's scope was closed, the job may now be using a destroyed client; if it was only superseded, the job uses a stale token until it expires.</p>
+<p><code>current</code> is an <code>Effect</code> precisely so the read happens at the point of use. Capture it per operation, or expose a method that reads internally, as <code>Database.query</code> does.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · the escaped checkout</span>The job replaces <code>Pool.use(pool, (conn) =&gt; conn.query(sql))</code> with <code>Effect.scoped(Pool.get(pool))</code> followed by the query. It compiles. When does the failure show up?</summary>
+<div class="answer">
+<p>At runtime, and not necessarily on this job. The checkout ends when <code>Effect.scoped</code> returns the connection, so the query runs on an item that has been returned to the pool. Under load, another fiber can be borrowing the same connection; the symptom is interleaved protocol traffic or "connection busy" errors, attributed to whichever query lost the race.</p>
+<p>This is why the pool lesson insists on two lifetimes. Nothing is closed, so nothing fails loudly — the item is simply shared without either borrower knowing.</p>
+</div>
+</details>
+
+<h2>7. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. The pool is created in the layer because…</p>
+  <button class="opt">pools cannot live inside a job scope</button>
+  <button class="opt">the layer makes the pool's queries faster</button>
+  <button class="opt">its lifetime should match the whole application's</button>
+  <button class="opt">it removes the need for checkouts entirely</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. Removing the per-job <code>Effect.scoped</code> causes…</p>
+  <button class="opt">job resources to accumulate until shutdown</button>
+  <button class="opt">an immediate compile error about scopes</button>
+  <button class="opt">the job's finalizers to run twice</button>
+  <button class="opt">the pool to release items early</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. The heartbeat stops before the temp dir is removed because…</p>
+  <button class="opt">fibers always outrank the plain finalizers</button>
+  <button class="opt">the temp dir was registered last</button>
+  <button class="opt">the scope interrupts fibers before release</button>
+  <button class="opt">it was registered after the directory</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. A job that fails mid-provision rolls back because…</p>
+  <button class="opt">the worker catches errors then deletes</button>
+  <button class="opt">its releases see a failure exit</button>
+  <button class="opt">the pool invalidates all the connections</button>
+  <button class="opt">the layer restarts the worker loop</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">5. <code>E = never</code> at a boundary and a scope in <code>R</code> both…</p>
+  <button class="opt">prove that nothing can go wrong</button>
+  <button class="opt">require a layer to be provided</button>
+  <button class="opt">state a promise placement must keep</button>
+  <button class="opt">erase every single runtime defect completely</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>8. Primary source</h2>
+<p>The three official pages behind this part: <a href="https://effect.website/docs/v4/resource-management/introduction.md">Introduction</a>, <a href="https://effect.website/docs/v4/resource-management/scope.md">Scope</a>, and the library's <a href="https://github.com/Effect-TS/effect/blob/main/packages/effect/ai-docs/src/01_effect/05_resources/20_layer-side-effects.ts">resource examples</a>. The precise semantics used throughout — ordering, strategies, closed-scope registration, <code>ScopedRef.set</code> failure, pool checkout — were verified by running programs (see <code>_scratchpad/verify-scope*.ts</code>) against effect@4.2.1.</p>
+<p>The compressed version of this part is the <a href="../reference/resources-quick-reference.html">Resources Quick Reference</a>. Its siblings cover the other two halves of the course: <a href="../reference/errors-quick-reference.html">Errors</a> and <a href="../reference/layers-quick-reference.html">Layers</a>.</p>
+
+<div class="callout">That is the arc: <em>effect-scoped cleanup → value-scoped cleanup → one-shot brackets → exit-aware rollback → manual scopes → ownership → fibers → rotation → pooling → combine</em>. Questions still open, or a lifetime that never quite clicked? Tell me the lesson number. And when you want to test this for real, run the same daemon with the pool at the wrong scale and watch memory and connection counts — the graph is more persuasive than any diagram.</div>
+
+<footer>Lesson 37 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

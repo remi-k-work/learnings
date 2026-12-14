@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 36 — Borrowed, not owned · Effect Resource Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 36 · Resource Management</p>
+<h1>Borrowed, not owned</h1>
+<p class="muted">Goal: distinguish the pool's lifetime from a checkout's lifetime — and use the borrow style that cannot hand you a returned item.</p>
+
+<p>The last three lessons each had one resource with one owner. Pools break that: there are many equivalent resources, a fixed cap on how many exist, and borrowers who arrive independently. The pool owns the items; a borrower owns a <em>checkout</em>. Most pool bugs come from confusing those two lifetimes.</p>
+
+<h2>1. The two lifetimes</h2>
+<div class="diagram">  pool's scope ──────────────────────────────────────────►
+     │  acquire item 1 ─────────────────────── release ──►
+     │  acquire item 2 ────────── release ───────────────►
+     │
+     │   checkout A ──► borrow ──► return
+     │   checkout B ──────► borrow ──────► return</div>
+<ul>
+<li><strong>The pool's lifetime</strong> is a scope. When it closes, the items that exist are released, in an unspecified order.</li>
+<li><strong>A checkout's lifetime</strong> is a scope too — usually a much shorter one. Returning an item does not close it; it puts it back for the next borrower.</li>
+</ul>
+<p>Two scopes, two questions: <em>when does the pool end?</em> and <em>when does this borrow end?</em> A leak in pool code is almost always an answer to the wrong one.</p>
+
+<h2>2. Constructing the pool</h2>
+<pre><code class="language-typescript">const pool = yield* Pool.make({
+  acquire: Effect.acquireRelease(openConnection, (conn) =&gt; closeConnection(conn)),
+  size: 10
+})
+// Effect&lt;Pool&lt;Connection, ConnError&gt;, never, Scope&gt;</code></pre>
+<p><code>Pool.make</code> itself requires a scope: the pool is a resource owner, so it needs an owner. Put it in a layer and the pool's lifetime becomes the application's — which is almost always what you want, since a pool rebuilt per request defeats its purpose.</p>
+<pre><code class="language-typescript">class Database extends Context.Service&lt;Database, {
+  readonly query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;Row&gt;, QueryError&gt;
+}&gt;()("app/Database", {
+  make: Effect.gen(function*() {
+    const pool = yield* Pool.make({ acquire: openConnection, size: 10 })
+    const query = Effect.fn("Database.query")(function*(sql: string) {
+      return yield* Pool.use(pool, (conn) =&gt; conn.query(sql))
+    })
+    return { query }
+  })
+}) {
+  static readonly layer = Layer.effect(this, this.make)
+}</code></pre>
+<p>Note what the service exposes: <code>query</code>, not the pool. Callers cannot check out a connection, so they cannot hold one past the call. The borrow is entirely inside the service — the same encapsulation argument as <a href="0029-scope-in-the-type.html">Lesson 29</a>'s narrow boundary.</p>
+
+<h2>3. <code>Pool.use</code> versus <code>Pool.get</code></h2>
+<table>
+<tr><th></th><th><code>Pool.use(pool, use)</code></th><th><code>Pool.get(pool)</code></th></tr>
+<tr><td>Borrow ends</td><td>when the callback settles</td><td>when the surrounding scope closes</td></tr>
+<tr><td><code>Scope</code> in caller's <code>R</code></td><td>no</td><td>yes</td></tr>
+<tr><td>Callback failures</td><td>item returned, error propagates</td><td>item stays checked out until scope close</td></tr>
+<tr><td>Use when</td><td>one operation owns the borrow</td><td>the borrow must span several steps or be handed on</td></tr>
+</table>
+<p><code>Pool.use</code> is the default. It is a bracket: acquire the borrow, run your callback, return the item — with no scope to thread through your code. <code>Pool.get</code> is for the case where several independent steps must share one checkout, and it makes you say so by requiring a scope.</p>
+
+<h2>4. The trap that catches everyone once</h2>
+<pre><code class="language-typescript">// ✗ the checkout ends before you use the item
+const conn = yield* Effect.scoped(Pool.get(pool))
+yield* conn.query("SELECT 1")</code></pre>
+<p><code>Effect.scoped</code> closes the checkout as it returns the value, so <code>conn</code> has already been returned to the pool — and may already be lent to another fiber. It is <a href="0029-scope-in-the-type.html">Lesson 29</a>'s escaped handle, one layer deeper: the connection is not closed, which makes it <em>worse</em> than a dead handle, because using it can corrupt another request's state.</p>
+<pre><code class="language-typescript">// ✓ the borrow covers the use
+yield* Pool.use(pool, (conn) =&gt; conn.query("SELECT 1"))
+
+// ✓ or make the checkout explicit and keep it open
+yield* Effect.scoped(
+  Effect.gen(function*() {
+    const conn = yield* Pool.get(pool)
+    yield* conn.query("SELECT 1")
+    yield* conn.query("SELECT 2")
+  })
+)</code></pre>
+<p>The rule mirrors the whole part: the value must not escape the scope that owns it. With a pool, escaping the <em>checkout</em> is a correctness bug even though nothing is closed.</p>
+
+<h2>5. Elastic pools and TTL</h2>
+<p><code>Pool.make</code> is a fixed-size pool. <code>Pool.makeWithTTL</code> grows between <code>min</code> and <code>max</code> and reclaims idle items:</p>
+<pre><code class="language-typescript">const pool = yield* Pool.makeWithTTL({
+  acquire: openConnection,
+  min: 2,
+  max: 20,
+  timeToLive: "1 minute"
+  // timeToLiveStrategy defaults to "usage"
+})</code></pre>
+<ul>
+<li><code>"usage"</code> (default) retires idle, unreserved items that are <em>excess</em>, measured from the last borrower's release. It keeps the minimum.</li>
+<li><code>"creation"</code> retires items by age, regardless of idleness.</li>
+</ul>
+<p>Reclamation is checked at most once per TTL, so an eligible item can live up to about twice the configured duration. That is a sizing detail, not a bug: do not set a 30-second TTL and expect a 30-second guarantee.</p>
+
+<h2>6. Pool or <code>LayerMap</code>?</h2>
+<table>
+<tr><th></th><th><code>Pool</code></th><th><code>LayerMap</code> (<a href="0013-keyed-resources-with-layermap.html">Lesson 13</a>)</th></tr>
+<tr><td>Items are</td><td>interchangeable</td><td>distinct per key</td></tr>
+<tr><td>You ask for</td><td>"any connection"</td><td>"the acme tenant's connection"</td></tr>
+<tr><td>Ownership</td><td>pool owns items, borrower owns checkout</td><td>map owns one layer per key</td></tr>
+<tr><td>Reuse</td><td>round-robin via borrow</td><td>keyed lookup, optional idle TTL</td></tr>
+</table>
+<p>Both are "many resources with a scope", and they answer different questions. If the choice is unclear, ask whether the caller cares <em>which</em> instance it gets. If not, it is a pool.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the escaped checkout</span><code>const conn = yield* Effect.scoped(Pool.get(pool))</code>. Is <code>conn</code> closed, or is it something worse?</summary>
+<div class="answer">
+<p>It is returned to the pool — not closed. With <code>size: 1</code>, the next borrower can receive the same connection while the first piece of code is still using it, so two fibers interleave queries on one socket. That is worse than a closed handle, which at least fails loudly.</p>
+<p>This is <a href="0033-who-owns-the-lifetime.html">Lesson 33</a>'s lifetime rule applied to checkouts: the reference may not leave the scope whose end returns it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · a failing callback</span>The callback passed to <code>Pool.use</code> fails. Is the connection leaked, returned, or destroyed?</summary>
+<div class="answer">
+<p>Returned to the pool. The borrow ends when the callback settles, on any exit — success, failure, or interruption — and the item goes back for reuse. The error propagates unchanged.</p>
+<p>Note what this does <em>not</em> guarantee: the connection is returned in whatever state the failure left it. A protocol error may leave the socket unusable, and the pool has no way to know. Health checks belong either in the callback (validate before returning) or in a wrapper that invalidates the item on specific errors.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · what the service exposes</span>Your <code>Database</code> service returns the pool itself so callers can "borrow when convenient". What have you given up?</summary>
+<div class="answer">
+<p>Encapsulation of the checkout lifetime. Callers can now hold a checkout across arbitrary code, return it late, or let it escape a scope — and the service can no longer reason about how many connections are in use or whether an item is healthy.</p>
+<p>Exposing <code>query(sql)</code> instead makes every borrow a bracket the service controls. The same reasoning as <a href="0029-scope-in-the-type.html">Lesson 29</a>: narrow the boundary where the resource is visible.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · TTL arithmetic</span>A pool is configured with <code>timeToLive: "30 seconds"</code> and the default strategy. An item becomes idle excess right after a check. Roughly how long can it live?</summary>
+<div class="answer">
+<p>Up to about 60 seconds. Reclamation is evaluated once per TTL, so an item that becomes eligible just after a check waits for the next one — hence "up to twice the duration".</p>
+<p>If you need a hard upper bound, TTL is the wrong instrument; use a fixed-size pool or an explicit invalidation policy. TTL is for reclaiming slack, not for enforcing a contract.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · pool versus keyed map</span>You need one connection per tenant, up to fifty tenants, each with its own credentials. Pool or <code>LayerMap</code>?</summary>
+<div class="answer">
+<p><code>LayerMap</code>. The instances are not interchangeable — each is bound to a tenant's credentials and schema — so "any connection" is the wrong question. Keyed lookup with an idle TTL also gives you per-tenant eviction, which a pool cannot express.</p>
+<p>A pool inside each tenant's layer is a reasonable composition: the map decides <em>which tenant</em>, the pool decides <em>how many connections that tenant gets</em>. That is <a href="0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a>'s capstone in one sentence.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. Returning an item to a pool…</p>
+  <button class="opt">closes the item's own underlying resource</button>
+  <button class="opt">ends the pool's entire owning scope</button>
+  <button class="opt">ends that checkout, not the item</button>
+  <button class="opt">invalidates the item for all borrowers</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. <code>Pool.use</code> is preferred because it…</p>
+  <button class="opt">adds no scope to caller requirements</button>
+  <button class="opt">keeps the item checked out afterwards</button>
+  <button class="opt">creates a new pool per call</button>
+  <button class="opt">disables interruption during each single borrow</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>Effect.scoped(Pool.get(pool))</code> is wrong because…</p>
+  <button class="opt">pools cannot be used inside scopes</button>
+  <button class="opt">the item is destroyed permanently now</button>
+  <button class="opt">the checkout outlives the value's use</button>
+  <button class="opt">the checkout ends before any use</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. A pool differs from <code>LayerMap</code> in that its items…</p>
+  <button class="opt">are always exactly one per key</button>
+  <button class="opt">are interchangeable for any single borrower</button>
+  <button class="opt">never need a scope to construct</button>
+  <button class="opt">are released when borrowed twice over</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p><code>node_modules/effect/src/Pool.ts</code> is the reference: <code>make</code> @284, <code>get</code> @508, <code>use</code> @551, <code>makeWithTTL</code> and the strategy types. The keyed alternative is covered by <a href="0013-keyed-resources-with-layermap.html">Lesson 13</a> and the library's <code>ai-docs/.../05_resources/30_layer-map.ts</code>.</p>
+<p>Next: <a href="0037-capstone-a-daemon-with-three-lifetimes.html">Lesson 37</a> combines a daemon, a pool, a rotation, and per-job scopes into one runnable program.</p>
+
+<div class="callout">A pool is two lifetimes wearing one name. Once you can point at "the pool's scope" and "this checkout's scope" separately, the API stops surprising you. The <a href="../index.html">index</a> has every lesson.</div>
+
+<footer>Lesson 36 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

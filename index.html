@@ -3,14 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Effect Services, Layers &amp; Error Management — Lessons</title>
+<title>Effect Services, Layers, Errors &amp; Resources — Lessons</title>
 <link rel="stylesheet" href="assets/lesson.css">
 </head>
 <body>
 <main>
 <p class="kicker">Course · Effect v4</p>
-<h1>Effect Services, Layers &amp; Error Management</h1>
-<p class="muted">A short, self-paced series on dependency management <em>and</em> failure handling in Effect — built from the official v4 docs and the Effect source. Best read in order.</p>
+<h1>Effect Services, Layers, Errors &amp; Resources</h1>
+<p class="muted">A short, self-paced series on dependency management, failure handling, and resource lifetimes in Effect — built from the official v4 docs and the Effect source. Best read in order.</p>
 
 <h2>Part I · Services &amp; Layers</h2>
 <ul class="lesson-list">
@@ -47,10 +47,25 @@
   <li><a href="lessons/0027-capstone-one-endpoint-every-failure.html"><span class="num">LESSON 27</span>Capstone - one endpoint, every failure: <code>POST /register</code> that gathers, accumulates, budgets, retries, reports, and translates to <code>E = never</code>, with the whole Part II arc in one file</a></li>
 </ul>
 
+<h2>Part III · Resource Management</h2>
+<ul class="lesson-list">
+  <li><a href="lessons/0028-the-cleanup-that-already-exists.html"><span class="num">LESSON 28</span>The cleanup that already exists - <code>ensuring</code>/<code>onExit</code>/<code>onError</code>, the three exits, and why effect-scoped cleanup is not value-scoped cleanup</a></li>
+  <li><a href="lessons/0029-scope-in-the-type.html"><span class="num">LESSON 29</span><code>Scope</code> is a requirement - reading the unresolved lifetime in <code>R</code>, <code>Effect.scoped</code>, uninterruptible acquisition, and the escaped value</a></li>
+  <li><a href="lessons/0030-bracketing-without-a-scope.html"><span class="num">LESSON 30</span>Bracketing without a scope - <code>acquireUseRelease</code>, the use exit, a release that may fail, and when to choose it over <code>Effect.scoped</code></a></li>
+  <li><a href="lessons/0031-finalizers-with-an-exit.html"><span class="num">LESSON 31</span>Finalizers with an exit - <code>addFinalizer</code> for state rather than values, and the all-or-nothing workspace transaction</a></li>
+  <li><a href="lessons/0032-scopes-by-hand.html"><span class="num">LESSON 32</span>Scopes by hand - <code>Scope.make</code>/<code>close</code>, reverse order, strategies, combined failures, and why a second close does not wait</a></li>
+  <li><a href="lessons/0033-who-owns-the-lifetime.html"><span class="num">LESSON 33</span>Who owns the lifetime - <code>Scope.provide</code> vs <code>Scope.use</code>, <code>Scope.fork</code> child scopes, and a scope per job in a daemon</a></li>
+  <li><a href="lessons/0034-fibers-that-die-with-their-scope.html"><span class="num">LESSON 34</span>Fibers that die with their scope - <code>forkScoped</code>/<code>forkIn</code>/<code>forkDetach</code>, the daemon-in-a-layer pattern, and use-after-release</a></li>
+  <li><a href="lessons/0035-rotating-a-resource.html"><span class="num">LESSON 35</span>Rotating a resource - <code>ScopedRef</code> for clients and credentials: acquire before release, keep the old value on failure</a></li>
+  <li><a href="lessons/0036-borrowed-not-owned.html"><span class="num">LESSON 36</span>Borrowed, not owned - <code>Pool</code> lifetime vs checkout lifetime, <code>Pool.use</code> vs <code>Pool.get</code>, TTL, and pool vs <code>LayerMap</code></a></li>
+  <li><a href="lessons/0037-capstone-a-daemon-with-three-lifetimes.html"><span class="num">LESSON 37</span>Capstone - three lifetimes, one daemon: app-scoped pool and rotating client, per-job scopes, rollback, and the whole Resource Management arc on one screen</a></li>
+</ul>
+
 <h2>References</h2>
 <ul class="lesson-list">
   <li><a href="reference/layers-quick-reference.html"><span class="num">REFERENCE</span>Layers Quick Reference — constructors, composition, memoization, naming</a></li>
   <li><a href="reference/errors-quick-reference.html"><span class="num">REFERENCE</span>Errors Quick Reference — channels, error classes, catching, Cause, retry, timeout, accumulation</a></li>
+  <li><a href="reference/resources-quick-reference.html"><span class="num">REFERENCE</span>Resources Quick Reference — scopes, finalizers, ownership, fibers, ScopedRef, pools, v3 renames, diagnostics</a></li>
 </ul>
 
 <footer>Built with the teach skill · Source: effect.website v4 docs + local Effect checkout</footer>
