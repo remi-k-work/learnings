@@ -144,7 +144,42 @@ class TodoRepo extends Context.Service&lt;TodoRepo, {
 <tr><td>Isolate state between tests</td><td>Provide the layer per test, or <code>Layer.fresh</code></td></tr>
 </table>
 
-<h2>10. Check yourself</h2>
+<h2>10. Drills — predict first, then reveal</h2>
+<p>Four test-suite decisions. Each one is a seam chosen for the wrong reason.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · which seam for which goal?</span>You want to test <code>Cache</code>'s real construction and parsing logic without touching the disk. Do you reach for <code>Effect.provideService(Cache, Cache.of({...}))</code> or <code>Cache.layerWithoutDependencies</code> plus a fake <code>FileSystem</code>?</summary>
+<div class="answer">
+<p><code>layerWithoutDependencies</code> plus a fake <code>FileSystem</code>. That seam runs the service's <em>real</em> construction and logic and fakes only the I/O.</p>
+<p><code>provideService(Cache, Cache.of({...}))</code> is the other seam, and it is wrong here: it bypasses construction entirely, so a bug in <code>make</code> — the very thing you wanted to exercise — cannot fail the test. The rule of thumb: use <code>layerWithoutDependencies</code> plus a <code>layerNoop</code> dependency when construction is where the bugs live; use <code>provideService</code> with a hand-written <code>.of</code> when you only care about the consumer and construction is irrelevant.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the assertion that looks wrong</span>Two tests run inside <code>layer(TodoRepo.layerTest)("TodoRepo", …)</code>. The first creates one todo; the second asserts <code>list.length === 1</code>. Is that a bug in the test?</summary>
+<div class="answer">
+<p>No — it is correct, and it is the lesson. The <code>layer(...)</code> helper builds the layer <em>once</em> for the whole block, so the <code>Ref</code> inside it — and everything written to it — is shared across the tests. The second test genuinely sees the first test's todo, provided the tests run in order.</p>
+<p>The wrong reaction is "each test gets a fresh context". That would be true with per-test <code>Effect.provide(layer)</code>, but <code>layer(...)</code> deliberately builds once and tears down in <code>afterAll</code>. This is <a href="0003-layer-memoization.html">Lesson 3</a>'s identity rule surfacing in the suite: the same property that shares one connection pool in production shares one <code>Ref</code> here. Embrace it when the tests are a sequence over shared state; isolate with per-test provide or <code>Layer.fresh</code> when they are not.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the method you didn't implement</span><code>Layer.mock(TodoRepo, { create })</code> omits <code>list</code>. A later refactor starts calling <code>repo.list</code> in the code under test. What happens?</summary>
+<div class="answer">
+<p>It compiles — the type still has <code>list</code> — and dies at runtime with an <code>UnimplementedError</code> defect pointing at the call site. Not <code>undefined</code>, not a silent empty array.</p>
+<p>Note the channel: the failure is a <em>defect</em>, not a typed error, because it is a programming mistake (the test lied about what it needed), not an expected failure. That is exactly what makes it loud — <a href="0017-the-two-channels.html">Part II</a>'s rule that defects mean "this should never happen" is what turns an untested assumption into a bright red test failure instead of a passing test asserting on garbage. Compared with an empty-object mock returning <code>undefined</code>, a partial mock makes the test's assumptions explicit and checked.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · sharing a layer, isolating one test</span>Most tests want to share one built <code>TodoRepo.layerTest</code>, but one test needs a clean, empty store. What do you do?</summary>
+<div class="answer">
+<p>Give that one test its own build — <code>Effect.provide(TodoRepo.layerTest)</code> in the test body (a fresh build each time), or wrap the layer in <code>Layer.fresh</code> for that test. Leave the shared <code>layer(...)</code> block for the tests that <em>want</em> the shared state.</p>
+<p>The point is that isolation and sharing are the same mechanism seen from opposite sides, not two different features. <code>layer(...)</code> shares because it builds once; per-test provide isolates because it builds per test. There is no global "reset the layer" call — and hunting for one is the tell that you are thinking of the context as mutable global state. It is a value built once; to get a new one, build again.</p>
+</div>
+</details>
+
+<h2>11. Check yourself</h2>
 
 <div class="quiz" data-answer="0">
   <p class="q">1. A service whose methods require no other services is easier to test because…</p>
@@ -182,7 +217,7 @@ class TodoRepo extends Context.Service&lt;TodoRepo, {
   <div class="feedback"></div>
 </div>
 
-<h2>11. Primary source</h2>
+<h2>12. Primary source</h2>
 <p>Read both library guides linked from <code>node_modules/effect/AGENTS.md</code>: <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/09_testing/20_layer-tests.ts"><code>20_layer-tests.ts</code></a> (the <code>TodoRepoTestRef</code> example — including the shared-layer assertion) and <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/09_testing/10_effect-tests.ts"><code>10_effect-tests.ts</code></a> (<code>it.effect</code>, <code>it.effect.each</code>, <code>TestClock</code>). Then see <a href="https://effect.website/docs/v4/requirements-management/layers.md#injecting-test-dependencies">Managing Layers — Injecting Test Dependencies</a> and <a href="https://effect.website/docs/v4/requirements-management/layers.md#mocking-the-service-directly">Mocking the Service Directly</a>. <code>Layer.mock</code> verified against <code>packages/effect/src/Layer.ts</code> at effect@4.2.1.</p>
 <div class="callout"><strong>Note:</strong> <code>@effect/vitest</code> is a separate package; <code>Layer.mock</code> and <code>Effect.provideService</code> work with any runner (vitest, node:test, bun:test) if you'd rather not add it. Missed a question? Tell me the number and your pick and I'll trace it.</div>
 

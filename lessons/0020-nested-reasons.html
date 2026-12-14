@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 20 — Nested Reasons · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 20 · Error Management</p>
+<h1>Nested reasons</h1>
+<p class="muted">Goal: model <em>one</em> top-level error that carries <em>many</em> precise causes inside a <code>reason</code> field — and handle those causes with the three operators built for it.</p>
+
+<p>Every error model so far had one flat error channel: <code>Effect&lt;A, NetworkError | ValidationError, R&gt;</code>. That works until one operation has a dozen distinguishable failure causes. A flat union makes the outer channel grow every time you add a cause, and every call site must enumerate them all. The alternative: keep the outer channel <strong>small and stable</strong>, and put the precise cause in a nested <code>reason</code>. This is the pattern behind errors like <code>AiError</code> or <code>ApiError</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+
+<h2>1. Two layers: a category, and a reason</h2>
+<p>Split the problem in two. The <strong>outer</strong> tag is the stable category — what kind of thing failed. The <strong>inner</strong> tag is the precise cause — why. You can add inner variants freely without adding a tag to the outer channel.</p>
+<div class="diagram">Flat union                          Nested reason
+Effect&lt;string, A | B | C&gt;           Effect&lt;string, ApiError&gt;
+                                    ApiError.reason : A | B | C
+
+outer channel: one tag              outer channel: one tag
+every call site: lists A | B | C    every call site: names ApiError
+adding D: change the channel        adding D: change ApiError.reason only</div>
+<p>Effect's v4 operators recognise this shape by the field <strong>name</strong>: it must be called exactly <code>reason</code>, it must be <code>readonly</code>, and it must hold a tagged error. That is not a convention you can rename — the type helpers literally match <code>{ readonly reason: … }</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+
+<h2>2. Defining a nested error</h2>
+<p>Model each cause as its own <code>Schema.TaggedError</code>, then compose them into the parent's <code>reason</code> field with <code>Schema.Union</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class RateLimitError extends Schema.TaggedError&lt;RateLimitError&gt;()("RateLimitError", {
+  retryAfter: Schema.Finite
+}) {}
+class QuotaExceededError extends Schema.TaggedError&lt;QuotaExceededError&gt;()("QuotaExceededError", {
+  limit: Schema.Int
+}) {}
+
+class AiError extends Schema.TaggedError&lt;AiError&gt;()("AiError", {
+  //                  ↓ the magic field name — must be "reason", must be readonly
+  reason: Schema.Union([RateLimitError, QuotaExceededError])
+}) {}
+
+declare const callModel: Effect.Effect&lt;string, AiError&gt;</code></pre>
+<div class="callout"><strong>Name it <code>reason</code>, not <code>cause</code>.</strong> <code>Cause</code> already means something different in Effect — the runtime failure value (typed errors, defects, interruptions) that Lesson 18 touched. A nested error lives in a field named <code>reason</code>; <code>Cause</code> is the container that can hold many <code>reasons</code>. Keeping the two names apart matters once you reach the <code>Cause</code> lesson.</div>
+
+<h2>3. <code>catchReason</code> — handle one inner cause</h2>
+<p><code>Effect.catchReason(parentTag, reasonTag, handler)</code> recovers from <em>one</em> nested reason. Crucially, the parent error <strong>stays in the error channel</strong> for the reasons you did not handle. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+<pre><code class="language-typescript">// Effect&lt;string, AiError&gt; — QuotaExceededError reason keeps AiError alive
+const backedOff = callModel.pipe(
+  Effect.catchReason("AiError", "RateLimitError", (reason) =&gt;
+    Effect.succeed(`retry after ${reason.retryAfter}s`)
+  )
+)</code></pre>
+<p>The handler receives the unwrapped reason, plus a second argument: the parent error with its <code>reason</code> narrowed to that variant — handy when you need the enclosing context. Supply the optional <code>orElse</code> to handle everything else in one place. Its first argument is the <strong>remaining reasons as a union</strong>, not a single reason. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+<pre><code class="language-typescript">const handled = callModel.pipe(
+  Effect.catchReason(
+    "AiError",
+    "RateLimitError",
+    (reason) =&gt; Effect.succeed(`retry after ${reason.retryAfter}s`),
+    // remaining reasons, as a union
+    (reasons) =&gt; Effect.succeed(`model failed: ${reasons._tag}`)
+  )
+)
+// Effect&lt;string, never&gt;</code></pre>
+
+<h2>4. <code>catchReasons</code> — a handler per inner cause</h2>
+<p>When several reasons each deserve their own recovery, use the table form. Keys are reason tags, values are their handlers — exactly like <code>catchTags</code>, one layer down. Reason tags you leave out keep the parent error in the channel. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+<pre><code class="language-typescript">const handled = callModel.pipe(
+  Effect.catchReasons("AiError", {
+    RateLimitError: (reason) =&gt; Effect.succeed(`retry after ${reason.retryAfter}s`),
+    QuotaExceededError: (reason) =&gt; Effect.succeed(`quota ${reason.limit} exceeded`)
+  })
+)
+// Effect&lt;string, AiError&gt; — SafetyBlockedError was never listed, so AiError remains
+// Effect&lt;string, never&gt;   once every reason tag has a handler</code></pre>
+<p>This is the one place a nested error is <em>narrower</em> than you might expect: after <code>catchReasons</code>, an unhandled reason does not simply vanish — the parent error stays in <code>E</code>, carrying only the reasons you did not handle. A reason tag that shares its name with a reason of a <em>different</em> parent is a genuine hazard here and in <code>unwrapReason</code> below: matching is by tag string, and TypeScript cannot catch a collision.</p>
+
+<h2>5. <code>unwrapReason</code> — promote reasons into the channel</h2>
+<p>Sometimes you would rather not special-case the depth at all. <code>Effect.unwrapReason(parentTag)</code> rewrites the parent error into its reasons, replacing the parent in the error channel. Now the ordinary top-level operators — <code>catchTags</code>, <code>catchTag</code>, fallbacks — can handle them directly. <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">[docs]</a></p>
+<pre><code class="language-typescript">// Before: Effect&lt;string, AiError&gt;
+// After:  Effect&lt;string, RateLimitError | QuotaExceededError&gt;
+const flattened = callModel.pipe(Effect.unwrapReason("AiError"))
+
+const handled = callModel.pipe(
+  Effect.unwrapReason("AiError"),
+  // now a plain catchTags table works — the nesting is gone
+  Effect.catchTags({
+    RateLimitError: (reason) =&gt; Effect.succeed(`back off ${reason.retryAfter}s`),
+    QuotaExceededError: (reason) =&gt; Effect.succeed(`raise quota ${reason.limit}`)
+  })
+)
+// Effect&lt;string, never&gt;</code></pre>
+<div class="callout"><strong>The tradeoff:</strong> <code>unwrapReason</code> flattens away the parent's identity. Once reasons are loose in the channel, code downstream can no longer tell which category they came from — so if <code>RateLimitError</code> can arrive from two different parents, that context is lost. Use <code>catchReason</code>/<code>catchReasons</code> when the enclosing error matters; use <code>unwrapReason</code> when you genuinely want to treat the reasons as top-level errors.</div>
+
+<h2>6. Picking the tool</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th><th>Resulting <code>E</code></th></tr>
+<tr><td>Recover one inner cause</td><td><code>catchReason(parent, reason, h)</code></td><td><code>parent</code> (narrowed)</td></tr>
+<tr><td>Recover one inner cause, default the rest</td><td><code>catchReason(…, orElse)</code></td><td>the <code>orElse</code> handler's <code>E</code></td></tr>
+<tr><td>Recover several inner causes</td><td><code>catchReasons(parent, { … })</code></td><td><code>parent</code> (narrowed), or <code>never</code></td></tr>
+<tr><td>Treat reasons as top-level errors</td><td><code>unwrapReason(parent)</code> then <code>catchTags</code></td><td>you choose</td></tr>
+<tr><td>Recover the whole category at once</td><td><code>catchTag("AiError", h)</code></td><td><code>never</code> (drops every reason)</td></tr>
+</table>
+<p>Notice the last row: if you never inspect <em>which</em> reason occurred, the nesting bought you nothing — reach for a plain <code>catchTag</code> on the parent instead.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Five situations. Each one has a tempting wrong answer — commit before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the field name</span>You define <code>class DbError extends Schema.TaggedError&lt;DbError&gt;()("DbError", { cause: Schema.Union([TimeoutError, ConstraintError]) }) {}</code> — <code>cause</code> reads better than <code>reason</code> here. Will <code>Effect.catchReason("DbError", "TimeoutError", h)</code> work?</summary>
+<div class="answer">
+<p>No. The operators match the field name <strong>literally</strong>: the type helper <code>TagsWithReason&lt;E&gt;</code> is built from a <code>ReasonTags</code> lookup that recognises exactly <code>{ readonly reason: … }</code> (<code>Effect.ts:5799</code>). Name it <code>cause</code> and the helper finds no reason tags — the call does not typecheck, and there is nothing for the runtime to match.</p>
+<p>This is a case where the compiler is on your side and the mistake is loud, which is worth appreciating: the same one-word rename on a field the runtime inspected by string would have been a silent bug. Here the type level does the checking.</p>
+<p>The name matters for a second reason too. <code>Cause</code> already means the runtime failure container — typed errors, defects, interruptions — so <code>cause</code> would collide with vocabulary you meet in <a href="0022-sandboxing-and-cause.html">Lesson 22</a>. A nested error lives in <code>reason</code>; a <code>Cause</code> holds many reasons.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · what stays in the channel</span><code>AiError.reason</code> is <code>RateLimitError | QuotaExceededError | SafetyBlockedError</code>. You handle only <code>RateLimitError</code>: <code>callModel.pipe(Effect.catchReason("AiError", "RateLimitError", h))</code>. What is the error channel now?</summary>
+<div class="answer">
+<p>Still <code>AiError</code>. Handling an inner cause does <em>not</em> remove the parent — the docs state it directly: <code>catchReason</code> handles a reason "without removing the parent error from the error channel".</p>
+<p>The trap is to reason by analogy with <code>catchTag</code>, where handling a tag subtracts it from <code>E</code>. One layer down, the subtraction happens <em>inside</em> the parent's <code>reason</code> union, not to the channel. The channel tag count is unchanged: zero new tags, zero removed.</p>
+<p>So who empties <code>E</code>? Only covering every reason — via <code>catchReasons</code> with all keys populated, an <code>orElse</code>, or a plain <code>catchTag("AiError", h)</code> if you never care which reason it was. If you wanted <code>QuotaExceededError | SafetyBlockedError</code> loose in the channel, the operator for that is <code>unwrapReason</code>, and that is a different decision (Drill 5).</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the table with a missing row</span><code>catchReasons("AiError", { RateLimitError: h, QuotaExceededError: h })</code> — but the reason union also contains <code>SafetyBlockedError</code>. What is <code>E</code>?</summary>
+<div class="answer">
+<p><code>AiError</code> again — carrying only the reasons you did not handle. An unlisted reason does not vanish, and it does not escape as itself; the parent stays alive with the leftover set.</p>
+<p>This is the lesson's quiet asymmetry: you opted into a table so you could handle several causes, and the type still refuses to declare victory while one key is missing. Add the third key and <code>E</code> collapses to <code>never</code>.</p>
+<p>One hazard lives right here. Matching is by <strong>tag string</strong>, so if another parent error also has a <code>RateLimitError</code> reason, the two are indistinguishable to this operator — and TypeScript cannot detect the collision. Unique reason tags across the whole codebase are your responsibility, the same way unique outer tags were in <a href="0019-selective-recovery.html">Lesson 19</a>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the orElse, one layer down</span>You add an <code>orElse</code> to <code>catchReason</code>, expecting it to be handed one remaining reason at a time. What does its first argument actually contain?</summary>
+<div class="answer">
+<p>The remaining reasons <strong>as a union</strong> — a single value whose type is the whole leftover set, not a per-reason fan-out. That is why the lesson's snippet reads <code>reasons._tag</code> and not a <code>switch</code> with a branch per variant: the handler runs once, for whichever of the unhandled reasons occurred.</p>
+<pre><code class="language-typescript">Effect.catchReason(
+  "AiError",
+  "RateLimitError",
+  (reason) =&gt; Effect.succeed(`retry after ${reason.retryAfter}s`),
+  (reasons) =&gt; Effect.succeed(`model failed: ${reasons._tag}`) // Quota | SafetyBlocked
+)</code></pre>
+<p>So the union is visible but not decomposed. If the unmatched reasons deserve genuinely different treatment, you want <code>catchReasons</code> with their keys spelled out — not an <code>orElse</code> doing a manual tag switch, which recreates the table with none of the type safety.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · when the nesting buys nothing</span>Design A recovers the whole category: <code>catchTag("AiError", h)</code>. Design B calls <code>unwrapReason("AiError")</code> and then matches <code>RateLimitError</code> — but that same reason tag also arrives from an <code>EmbeddingError</code> parent. What has each design thrown away?</summary>
+<div class="answer">
+<p>Design A never inspects <em>which</em> reason occurred, so the nested structure is doing no work at all — a flat union, or a single non-nested error type, would have said the same thing with less machinery. If every consumer of an error recovers it wholesale, the nesting is decoration.</p>
+<p>Design B keeps the precise cause but discards the category. Once reasons are loose in the channel, a <code>RateLimitError</code> from <code>AiError</code> and one from <code>EmbeddingError</code> are the same value: a handler written for the model's rate limit will now silently absorb the embedding one, and the type will not complain.</p>
+<p>That is the rule to take away: <strong>nest when the category carries information the reason does not.</strong> If you would always name the parent explicitly, you wanted a top-level error. If you would always flatten immediately, you wanted a flat union. The two-layer shape pays exactly when downstream code sometimes asks "what kind of thing failed?" and sometimes asks "why?".</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. A nested error must be stored in a field named…</p>
+  <button class="opt">error</button>
+  <button class="opt">reason</button>
+  <button class="opt">cause</button>
+  <button class="opt">context</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. After <code>catchReason</code> handles one reason, the remaining reasons…</p>
+  <button class="opt">stay in the parent error type</button>
+  <button class="opt">vanish from the parent error type</button>
+  <button class="opt">replace the parent error with defects</button>
+  <button class="opt">become new tags on the parent</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. <code>unwrapReason</code> changes the error channel by…</p>
+  <button class="opt">discarding every nested reason it finds</button>
+  <button class="opt">hiding all reasons inside the parent</button>
+  <button class="opt">replacing the parent with its reasons</button>
+  <button class="opt">renaming the parent to match reasons</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">4. For the operators to recognise a nested error, its <code>reason</code> field must hold…</p>
+  <button class="opt">any ordinary value without a tag</button>
+  <button class="opt">a plain string or number value</button>
+  <button class="opt">a nested Effect or Layer value</button>
+  <button class="opt">a tagged error with a _tag</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>Read the <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-nested-error-reasons">Catching Nested Error Reasons</a> section of the Expected Errors guide. There is a first-party runnable example in <code>node_modules/effect/ai-docs/src/01_effect/04_errors/20_reason-errors.ts</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>. Next up: <strong>transforming and observing errors</strong> — <code>mapError</code>, <code>mapBoth</code>, <code>tapError</code>, and <code>filterOrFail</code>, to reshape and inspect failures without recovering from them. Back to <a href="0019-selective-recovery.html">Lesson 19</a> if the difference between <code>catchReason</code> and <code>catchTag</code> still feels blurry.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when should I nest reasons instead of just using a flat tagged union?" is a great next question.</div>
+
+<footer>Lesson 20 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

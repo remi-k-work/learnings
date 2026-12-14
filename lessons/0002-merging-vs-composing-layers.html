@@ -54,7 +54,46 @@ const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
 )</code></pre>
 <p>Read each line as: <em>"these layers run in parallel; then feed them the layer that satisfies their shared needs."</em> Infrastructure → domain → application. <a href="https://effect.website/docs/v4/requirements-management/layers.md">[docs]</a></p>
 
-<h2>5. Check yourself</h2>
+<h2>5. Drills — predict first, then reveal</h2>
+<p>Four wirings. Each one is a place the graph does something quieter than it looks.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · both layers are in the pile</span><code>LoggerLive</code> needs <code>Config</code>. You write <code>Layer.merge(ConfigLive, LoggerLive)</code> and hand that to your program. Does <code>Logger</code> get its <code>Config</code>?</summary>
+<div class="answer">
+<p>No. The merged layer still <em>requires</em> <code>Config</code> — its type is <code>Layer&lt;Config | Logger, never, Config&gt;</code> — so providing it to your program will not even typecheck, because the <code>Config</code> requirement stays exposed.</p>
+<p>The intuition behind the question is wrong in a way that matters: even if you satisfied <code>Config</code> separately, <code>merge</code> built <code>ConfigLive</code> and <code>LoggerLive</code> <em>in parallel with no connection between them</em>. Having <code>ConfigLive</code> present does not feed <code>LoggerLive</code>'s input. <code>merge</code> stacks boxes; it never draws a wire.</p>
+<p>The fix is <code>Layer.merge(ConfigLive, LoggerLive).pipe(Layer.provide(ConfigLive))</code> — or, cleaner, skip the merge and connect directly: <code>Layer.provide(LoggerLive, ConfigLive)</code>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the service that goes missing</span><code>DatabaseLive.pipe(Layer.provide(ConfigLive))</code> — which service does the result expose, and which one vanished?</summary>
+<div class="answer">
+<p>It exposes <code>Database</code> only; <code>Config</code> is gone.</p>
+<p><code>provide</code> feeds the supplier's output into the served layer and then <em>hides</em> the supplier. So the result is <code>Layer&lt;Database, never, …&gt;</code>, not <code>Layer&lt;Database | Config, …&gt;</code>. The temptation is to think "ConfigLive was part of this, so Config must be available downstream" — that is <code>provideMerge</code>, a different combinator.</p>
+<p>Hiding is the point: the fewer services flow downstream, the less each later layer can reach into. Reach for the visible-output variant only when a <em>later</em> layer genuinely needs <code>Config</code> too.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · you want both, and it must still wire</span>A downstream layer needs both <code>Logger</code> and <code>Config</code>, and <code>LoggerLive</code> needs <code>Config</code>. Do you reach for <code>merge</code> or <code>provideMerge</code>?</summary>
+<div class="answer">
+<p><code>provideMerge</code> — <code>LoggerLive.pipe(Layer.provideMerge(ConfigLive))</code>. It wires <code>Config</code> into <code>LoggerLive</code> <em>and</em> keeps <code>Config</code> visible: <code>Layer&lt;Logger | Config, never, never&gt;</code>.</p>
+<p>The trap is choosing <code>merge</code> because the requirement reads as "both services should be available". <code>merge</code> would also expose both outputs, but it would <strong>not</strong> satisfy <code>LoggerLive</code>'s <code>Config</code> need — leaving <code>Config</code> in the requirements and the wiring undone. "Expose both" and "connect them" are two separate decisions; only <code>provideMerge</code> makes both.</p>
+<p>The usual advice still applies: prefer <code>provide</code> unless a downstream layer truly needs <code>Config</code>. Keeping a dependency visible leaks authority into everything below it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · which argument disappears?</span>In <code>Layer.provide(A, B)</code>, which layer's output is consumed and hidden, and which one is exposed?</summary>
+<div class="answer">
+<p><code>B</code> — the second argument — is the supplier: its output is fed into <code>A</code> and then hidden. <code>A</code> is what stays exposed.</p>
+<p>Read the data-first form as "<em>provide <code>A</code> with <code>B</code></em>", matching the pipe form <code>A.pipe(Layer.provide(B))</code>. It is easy to read <code>provide(A, B)</code> as "<code>A</code> provides <code>B</code>", which is exactly backwards — and because both sides are layers, it can still typecheck in some graphs, producing a requirement error somewhere far from the line you wrote.</p>
+<p>When in doubt, write the pipe form. The subject of that sentence is syntactically the layer that stays.</p>
+</div>
+</details>
+
+<h2>6. Check yourself</h2>
 
 <div class="quiz" data-answer="2">
   <p class="q">1. <code>Layer.merge(A, B)</code> produces an output of…</p>
@@ -92,7 +131,7 @@ const AppLive = Layer.mergeAll(PaymentGatewayLive, NotificationLive).pipe(
   <div class="feedback"></div>
 </div>
 
-<h2>6. Primary source</h2>
+<h2>7. Primary source</h2>
 <p>Read <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers</a> sections "Combining Layers" through "ProvideMerge" — it uses exactly the Config/Logger/Database example above.</p>
 
 <div class="callout"><strong>Felt fast?</strong> This lesson is the compressed version. <a href="0007-reading-layer-graphs-slowly.html">Lesson 7</a> walks through the same ideas one type at a time, and <a href="0008-practice-wiring-layer-graphs.html">Lesson 8</a> is six hands-on exercises with explanations.</div>

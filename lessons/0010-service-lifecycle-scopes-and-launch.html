@@ -112,7 +112,42 @@ const program = Effect.gen(function* () {
 <tr><td>Just the built services, no release control</td><td><code>Layer.build</code> inside <code>Effect.scoped</code></td></tr>
 </table>
 
-<h2>7. Check yourself</h2>
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Four lifetime questions. "Who closes it, and when?" has a precise answer each time.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · you never called <code>close()</code></span><code>Pool.make</code> opens a connection with <code>Effect.acquireRelease</code>, and <code>Pool.layer</code> shows no <code>Scope</code> requirement. You run <code>Effect.provide(program, Pool.layer)</code> and finish. Did the pool leak?</summary>
+<div class="answer">
+<p>No. The layer owns a scope, and that scope closes when the provided run completes — success, failure, or interruption. The <code>close()</code> you never wrote is the release half of <code>acquireRelease</code>, run by the scope's finalizer.</p>
+<p>The trap is reading the missing <code>Scope</code> requirement as "nobody owns this, so nobody closes it". The opposite is true: the requirement is absent <em>because</em> the layer absorbed the scope. You only have to think about closing when you take a different build path — <code>Layer.build</code> inside your own <code>Effect.scoped</code> (you choose when the block ends), or <code>Layer.launch</code> (interrupting the fiber ends it).</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · forgetting the scope</span>You call <code>const ctx = yield* Layer.build(Pool.layer)</code> and then use the pool — with no <code>Effect.scoped</code> anywhere. What is missing?</summary>
+<div class="answer">
+<p>A <code>Scope</code>. <code>Layer.build(self)</code> returns <code>Effect&lt;Context&lt;ROut&gt;, E, RIn | Scope.Scope&gt;</code> — it needs a scope to manage release. Without <code>Effect.scoped</code> wrapping it, either the type does not compile (a <code>Scope</code> requirement remains), or, if a scope is supplied from elsewhere, you have decoupled the resource's lifetime from the block that uses it and lost the guarantee that release follows use.</p>
+<p>The lesson's point bears repeating: "when is this released?" is always "when does its scope close?" <code>Effect.provide</code> answers it automatically (the run's scope), <code>Effect.scoped</code> answers it at the block's end, <code>Layer.launch</code> answers it at interruption. Calling <code>Layer.build</code> bare is the one form that leaves the question open.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the process that will not exit</span>You write <code>await Effect.runPromise(Layer.launch(AppLive))</code> as the last line of your entry point. What happens?</summary>
+<div class="answer">
+<p>It never resolves. <code>Layer.launch</code> is <code>Effect.scoped(Effect.andThen(Layer.build(self), Effect.never))</code> — it deliberately runs forever, which is the whole point for a server or daemon. The resources stay alive for exactly as long as the fiber runs; interrupting the fiber is what closes the scope.</p>
+<p>So the shape is not "await the launch" but "give the fiber to a runtime that will interrupt it on shutdown": <code>Effect.runFork(Layer.launch(AppLive))</code>, or <code>NodeRuntime.runMain(Layer.launch(AppLive))</code> with the signal handlers installed. If your process hangs at the end, this line is the first suspect, and the fix is almost always "fork it, don't await it" (<a href="0015-who-owns-the-process.html">Lesson 15</a>).</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · one shared pool, or two?</span>The same scoped <code>Pool.layer</code> is built by two independent top-level runs — say two entry points, or two <code>runPromise</code> calls. How many connections open, and how many <code>close()</code>s get registered?</summary>
+<div class="answer">
+<p>Two connections and two closes — one per independent build. Memoization (<a href="0003-layer-memoization.html">Lesson 3</a>) shares a build within a single <code>MemoMap</code>, not across separate runs. Each root gets its own instance with its own lifetime.</p>
+<p>That is a bug or a feature depending on intent. If you counted on a single connection pool, that identity is what guarantees it, and you get it by building once in a shared <code>MemoMap</code> (the <code>ManagedRuntime</code> pattern of <a href="0014-managed-runtime.html">Lesson 14</a>). If you want isolation — tests, per-tenant pools — the fact that separate builds are separate is exactly the lever you pull, and <code>Layer.fresh</code> makes it explicit even inside one graph.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
 
 <div class="quiz" data-answer="0">
   <p class="q">1. <code>Layer.launch(layer)</code> builds the layer and then…</p>
@@ -150,7 +185,7 @@ const program = Effect.gen(function* () {
   <div class="feedback"></div>
 </div>
 
-<h2>8. Primary source</h2>
+<h2>9. Primary source</h2>
 <p>Read the <a href="https://effect.website/docs/v4/requirements-management/layers.md#converting-a-layer-to-an-effect">Effect docs — Converting a Layer to an Effect</a>, then the <a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">lifecycle example under Defining Services</a>. Both are short and map directly onto sections 3 and 4 above. Source for the exact signatures: <code>packages/effect/src/Layer.ts</code> at effect@4.2.1 (<code>build</code>, <code>launch</code>).</p>
 
 <div class="callout">This is the last core piece I'd call essential: you can now read a layer, wire it, reason about sharing, handle its failures, and control its lifetime. Ask me anything about scopes or launch — or if a quiz question tripped you, tell me the number and your pick. Possible follow-ons: <code>Layer.suspend</code> / <code>Layer.unwrap</code> (choosing layers at runtime), or testing with mock layers from Lesson 9's tags.</div>

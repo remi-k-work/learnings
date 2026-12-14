@@ -55,7 +55,42 @@ const ctx = yield* Layer.buildWithMemoMap(ALive, memoMap, scope)
 // Building ALive again against the same memoMap reuses the result</code></pre>
 <p>Related: <code>Layer.forkMemoMap</code> creates a child map that sees the parent's already-built layers but keeps its own new builds private (since 4.2.0, pass <code>{ fresh: [...] }</code> to force specific layers to rebuild). This is how nested test suites share infrastructure without leaking state.</p>
 
-<h2>5. Check yourself</h2>
+<h2>5. Drills — predict first, then reveal</h2>
+<p>Four build counts. The whole lesson is predicting the number.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · identical code, twice</span><code>const mk = () =&gt; Layer.effect(A, Effect.sync(init))</code>, and you write <code>Layer.merge(mk(), mk())</code>. How many times does <code>init</code> run?</summary>
+<div class="answer">
+<p>Twice. The two calls produce two distinct layer <em>values</em>, and memoization keys on reference identity — not on "this looks like the same layer". Identical source text is not identical identity.</p>
+<p>This is the sharpest form of the rule, because nothing in the code signals the difference. The same trap appears whenever a layer factory is called from a per-request function: every request gets a fresh layer, and the "shared connection pool" quietly becomes one pool per request. Create layer values once at module scope and reuse them.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the edge or the middle?</span><code>ALive</code> allocates a <code>Ref</code>. You can either provide it once at the edge, or call <code>Effect.provide(A, ALive)</code> twice inside an <code>Effect.gen</code>. Which sharing happens?</summary>
+<div class="answer">
+<p>Only the edge one shares. Provided once around the whole program, the single layer value builds once and the <code>Ref</code> is shared. Provided twice locally, it builds at each site — two <code>Ref</code>s, two independent services, and anything written into the first is invisible to the second.</p>
+<p>The local form is not "the same provide, just closer to use". It is a distinct build, because each site is its own construction in its own scope. If you catch yourself providing the same layer in two branches, hoist it above them and provide once — or pass an explicit <code>MemoMap</code> so the two sites agree to share.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · does <code>fresh</code> spread?</span><code>Layer.merge(Layer.provide(BLive, Layer.fresh(ALive)), Layer.provide(CLive, ALive))</code> — the left branch wraps <code>ALive</code> in <code>fresh</code>, the right does not. How many times does <code>ALive</code> build?</summary>
+<div class="answer">
+<p>Twice: the fresh branch is its own instance, and the plain branch builds once more. <code>fresh</code> makes <em>that one occurrence</em> non-shared; it does not flip a global switch, and it does not disturb the identity of the bare <code>ALive</code> on the right.</p>
+<p>The lesson's example wraps <em>both</em> branches in <code>fresh</code> to get two isolated instances. Wrap only one and you get an odd shape: one fresh copy plus the shared copy. <code>fresh</code> is per-occurrence, which is why it reads as "opt this one out of sharing" rather than "reset sharing".</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · across two runs</span>You call <code>Effect.runPromise(Effect.provide(program, AppLive))</code> twice, in two separate invocations. Does <code>AppLive</code> build once or twice?</summary>
+<div class="answer">
+<p>Twice. Each top-level run creates its own <code>MemoMap</code>, so sharing lasts only as long as a single build. Two separate runs are two separate worlds, even if they name the same layer value.</p>
+<p>This is the seam <a href="0014-managed-runtime.html">Lesson 14</a>'s <code>ManagedRuntime</code> closes: it holds one <code>MemoMap</code> and one built context across many runs, which is exactly what a long-lived server needs. It also explains a classic surprise — a global counter that "resets every request" is not being reset; it is being rebuilt in a new run's fresh context each time.</p>
+</div>
+</details>
+
+<h2>6. Check yourself</h2>
 
 <div class="quiz" data-answer="2">
   <p class="q">1. Layers are memoized based on…</p>
@@ -93,7 +128,7 @@ const ctx = yield* Layer.buildWithMemoMap(ALive, memoMap, scope)
   <div class="feedback"></div>
 </div>
 
-<h2>6. Primary source</h2>
+<h2>7. Primary source</h2>
 <p><a href="https://effect.website/docs/v4/requirements-management/layer-memoization.md">Effect docs — Layer Memoization</a>. Short page; every example there is runnable.</p>
 
 <div class="callout">Questions? Try asking: "when would forkMemoMap bite me in tests?" or "does this mean my DB pool is safe to share?" Next up could be defining services the official way with <code>Context.Service</code> + <code>make</code>, static <code>layer</code> / <code>layerWithoutDependencies</code>.</div>

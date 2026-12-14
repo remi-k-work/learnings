@@ -77,7 +77,34 @@ const test = Effect.gen(function* () {
 )</code></pre>
 <div class="callout"><strong>Scope reminder:</strong> provideService-style overrides are lexical to the effect you call them on — a sibling branch of your program never sees them. That's the deliberate difference from mutating a global.</div>
 
-<h2>4. Check yourself</h2>
+<h2>4. Drills — predict first, then reveal</h2>
+<p>Three overrides, and how far each one actually reaches.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · why is there no requirement?</span>You use <code>Clock.currentTimeMillis</code> and <code>Console.log</code> in a program and the type is still <code>Effect&lt;void, never, never&gt;</code>. Where did <code>Clock</code> and <code>Console</code> go?</summary>
+<div class="answer">
+<p>Nowhere — they were never requirements. Each default service is a <code>Context.Reference</code> with a lazily-built, cached <code>defaultValue</code>. If the runtime looks the key up and finds nothing, it falls back to the default, so <code>Clock</code> and <code>Console</code> are always resolvable without a layer.</p>
+<p>The reasonable wrong guess is "Effect ships a built-in layer for these, so they are provided for free". Not so: there is no layer to find. That difference is exactly why a <code>provideService</code> override is possible <em>and</em> why it needs no wiring — you are shadowing a default, not supplying a missing dependency.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · how far does an override reach?</span>You attach <code>Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({ PORT: 8080 }))</code> to one branch of an <code>Effect.gen</code>. Does a sibling branch in the same generator see <code>PORT 8080</code>?</summary>
+<div class="answer">
+<p>No. The override is lexical to the effect you attach it to and that effect's children. A sibling branch never sees it, because the context is threaded through the effect value, not stored globally.</p>
+<p>The wrong instinct is to compare it to a process-wide environment variable any code can read. That is exactly what it is <em>not</em> — which is why override-based tests run alongside each other without interfering, and why <code>Random.withSeed(...)</code> changes only the pipeline it is piped onto. If two branches need the same override, that is a signal to lift it to their shared ancestor — usually the edge — rather than repeat it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · Service or Reference?</span>A teammate defines <code>FeatureFlags</code> as a <code>Context.Service</code> with a <code>layer</code>, so every program reading a flag must provide that layer. When would <code>Context.Reference</code> have been the better tool?</summary>
+<div class="answer">
+<p>Whenever there is a sensible default and you want the requirement to be zero. A <code>Context.Reference</code> resolves to its <code>defaultValue</code> when nothing is provided — <code>never</code> requirements, no layer to remember. A <code>Context.Service</code> with no provider is a missing-service failure at runtime.</p>
+<p>The two differ in what absence <em>means</em>. For a tunable — a feature flag, a default timeout, a retry budget — absence is normal, so a Reference fits and still allows a scoped test override. For something that must be constructed per app (a pool, a client), absence is a bug, and a Service is right. Choosing a Service for a defaultable value forces every caller to carry a layer it should not need — the <a href="0001-reading-the-layer-type.html">Lesson 1</a> leak in a new guise.</p>
+</div>
+</details>
+
+<h2>5. Check yourself</h2>
 
 <div class="quiz" data-answer="3">
   <p class="q">1. <code>Clock</code> and friends are exposed to effects as…</p>
@@ -115,7 +142,7 @@ const test = Effect.gen(function* () {
   <div class="feedback"></div>
 </div>
 
-<h2>5. Primary source</h2>
+<h2>6. Primary source</h2>
 <p><a href="https://effect.website/docs/v4/requirements-management/default-services.md">Effect docs — Default Services</a>. For the test doubles, read the <code>effect/testing</code> module in your local checkout (<code>packages/effect/src/testing/</code>) — it's short and authoritative.</p>
 
 <div class="callout">Questions? Try asking: "when should I define my own Reference instead of a Service?" or "how do TestClock and TestConsole compose with vitest?" Next up could be the capstone — wiring a multi-service app end-to-end.</div>

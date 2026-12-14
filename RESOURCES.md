@@ -1,4 +1,4 @@
-# Effect Services & Layers Resources
+# Effect Services, Layers &amp; Error Management Resources
 
 ## Knowledge
 
@@ -20,6 +20,12 @@
   Canonical entry-point shapes — `NodeRuntime.runMain` (installs SIGINT/SIGTERM) and `Layer.launch` as a long-running app. Use for: the "who owns the process" decision (Lesson 15).
 - Library resource + integration examples: `node_modules/effect/ai-docs/src/01_effect/05_resources/30_layer-map.ts`, `.../04_integration/10_managed-runtime.ts`
   `LayerMap.Service` with a per-tenant `DatabasePool` factory (idle TTL), and the `ManagedRuntime` + Hono handler. Use for: the capstone that combines them — one handler, per-tenant pools (Lesson 16).
+- [Effect docs: Error Management (v4)](https://effect.website/docs/v4/error-management/)
+  Eleven-page official guide — `expected-errors`, `unexpected-errors`, `fallback`, `matching`, `retrying`, `timing-out`, `sandboxing`, `error-accumulation`, `error-channel-operations`, `parallel-and-sequential-errors`, `yieldable-errors` (mirrored to `_scratchpad/error-docs/`). Use for: authoritative semantics for the Error Management series (Lessons 17+).
+- Local design note: `_scratchpad/effect-error-handling.md`
+  Skill-style v4 error guide: v3→v4 API rename tables, error-class decision tree, `catchTag(s)`/`catchReason(s)`/`unwrapReason`, Cause structure, `ErrorReporter`, domain/boundary patterns. Note: prose uses `Data.TaggedError`; version claims are v4-wide (spot-checked clean against 4.2.1). Use for: the rename table and boundary patterns.
+- Library error examples: `node_modules/effect/ai-docs/src/01_effect/04_errors/` (`01_error-handling.ts`, `10_catch-tags.ts`, `20_reason-errors.ts`)
+  Canonical `Schema.TaggedError` + `catchTag`/`catchTags`/`catchReason(s)`/`unwrapReason`. Use for: first-party code shapes (Lesson 17+).
 
 ## Wisdom (Communities)
 

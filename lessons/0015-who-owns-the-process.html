@@ -100,7 +100,42 @@ ManagedRuntime.isManagedRuntime(value) // narrows unknown → ManagedRuntime</co
 <li><strong>Lesson 3:</strong> the memo map still decides whether two runtimes share service instances.</li>
 </ul>
 
-<h2>7. Check yourself</h2>
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Four boundary questions. The thread holding them together is who owns the lifetime.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · who calls <code>dispose</code>?</span><code>NodeRuntime.runMain(program)</code> versus <code>ManagedRuntime.make(AppLive)</code> — which one installs the <code>SIGINT</code>/<code>SIGTERM</code> handlers for you?</summary>
+<div class="answer">
+<p><code>NodeRuntime.runMain</code>. It owns the process and turns the signals into interruptions of running fibers, so shutdown is automatic. A <code>ManagedRuntime</code> deliberately does <em>not</em> — the host owns the process, so the host wires the hook and calls <code>runtime.dispose()</code>.</p>
+<p>The single deciding question is "who calls <code>dispose</code>?" Effect-owned shapes (<code>runMain</code>, with <code>Layer.launch(AppLive)</code> inside it) answer it for you. A <code>ManagedRuntime</code> inside Express or Hono answers "your host program", which is why you write the <code>process.once("SIGTERM", shutdown)</code> yourself. Assuming the runtime installs handlers because <code>runMain</code> does is the quiet mistake: the process never shuts down gracefully, and nobody notices until a deploy hangs.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · what order does disposal happen in?</span>You call <code>runtime.dispose()</code>. Do the layer's resources close first, or do in-flight fibers get cleaned up first?</summary>
+<div class="answer">
+<p>In-flight fibers first: <code>dispose</code> interrupts the fibers the runtime started, <em>waits for their finalizers</em>, and only then releases the layer's resources. It runs uninterruptibly throughout, so step 3 waits on step 2.</p>
+<p>The order is the useful part: an in-flight request drains with the layer's services <em>still available</em> — it can finish writing its response or closing its transaction — and the pools close only afterward. The wrong mental model is "dispose returns immediately and everything snaps shut", which would cut in-flight work off mid-flight. That is also why real hosts stop accepting new requests first, then <code>await runtime.dispose()</code>: refuse, drain, release.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the guard that stays true</span>After <code>runtime.dispose()</code>, does <code>ManagedRuntime.isManagedRuntime(runtime)</code> still return <code>true</code>?</summary>
+<div class="answer">
+<p>Yes. The marker is still on the value; the guard tells you a value <em>is</em> a runtime, not that it is still usable. Pair it with your own lifecycle flag if the distinction matters.</p>
+<p>The misread is to treat the guard as a liveness check — "it's a runtime, so I can run on it". A disposed runtime carries the same brand, so the guard happily passes and then the run fails. This is a recurring shape: a type guard answers a question about <em>kind</em>, not about <em>state</em>. The same care applies to any narrowing helper that inspects a shape rather than a status.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · where the 404 becomes a 500</span>A handler calls <code>await runtime.runPromise(repo.getById(id))</code>, and the repo can fail with <code>TodoNotFound</code>. The framework turns the rejection into a 500. Where is the fix?</summary>
+<div class="answer">
+<p>Inside the effect, before <code>runPromise</code>: <code>repo.getById(id).pipe(Effect.catchTag("TodoNotFound", () =&gt; Effect.succeed(null)))</code>, then map <code>null</code> to a 404 in the handler.</p>
+<p>By the time a value crosses into framework code its error channel should already be <code>never</code> — the framework knows nothing about <code>TodoNotFound</code> and can only see an untyped rejection, which it maps to the least specific status it has. Handle the typed failure while the type is still known; let the Promise boundary carry only success. This is <a href="0009-when-layers-fail.html">Lesson 9</a>'s <code>catchTag</code> at the outermost edge, and the general rule "translate errors where the types are known, not where they are not".</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
 
 <div class="quiz" data-answer="2">
   <p class="q">1. Unlike <code>NodeRuntime.runMain</code>, a <code>ManagedRuntime</code>'s shutdown is…</p>
@@ -138,7 +173,7 @@ ManagedRuntime.isManagedRuntime(value) // narrows unknown → ManagedRuntime</co
   <div class="feedback"></div>
 </div>
 
-<h2>8. Primary source</h2>
+<h2>9. Primary source</h2>
 <p>Read the library's own examples, all linked from <code>node_modules/effect/AGENTS.md</code>: <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/06_running/10_run-main.ts"><code>10_run-main.ts</code></a> (<code>NodeRuntime.runMain</code> and signal handling), <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/06_running/20_layer-launch.ts"><code>20_layer-launch.ts</code></a> (<code>Layer.launch</code> as the entry point), and <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/04_integration/10_managed-runtime.ts"><code>10_managed-runtime.ts</code></a> (the <code>ManagedRuntime</code> + Hono bridge from Lesson 14). Signatures and disposal semantics verified against <code>ManagedRuntime.d.ts</code> at effect@4.2.1 (<code>runMain</code> wrappers, <code>dispose</code>/<code>disposeEffect</code> ordering, <code>Services</code>/<code>Error</code>, <code>isManagedRuntime</code>). The host-lifetime table follows from the rule that a runtime owns its layer's scope — see <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers (v4)</a>.</p>
 
 <div class="callout">Good stopping point for the layer series: define → wire → share → scope → choose → fail → test → key → bridge → <em>own</em>. Missed a question? Tell me the number and your pick. A natural next step would be <a href="0016-capstone-tenant-pools-from-http-handlers.html">Lesson 16</a> — <code>ManagedRuntime</code> + <code>LayerMap</code> together in one HTTP handler, which also closes out the series.</div>

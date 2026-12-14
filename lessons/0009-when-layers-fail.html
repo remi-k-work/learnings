@@ -134,7 +134,42 @@ const runnable = Effect.provide(program, Database.layer)
 <tr><td>Survive a transient failure</td><td>retry inside <code>make</code></td></tr>
 </table>
 
-<h2>9. Check yourself</h2>
+<h2>9. Drills — predict first, then reveal</h2>
+<p>Four situations. Each one asks what a layer's failure actually reaches.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · does providing the layer handle its failure?</span><code>Database.layer</code> can fail with <code>DatabaseConfigError</code>. You write <code>Effect.provide(program, Database.layer)</code>. What is the error channel of the result?</summary>
+<div class="answer">
+<p>Still <code>DatabaseConfigError</code>. <code>provide</code> subtracts the layer's <em>requirements</em>; it does not swallow the layer's <em>construction error</em>. If the build fails, <code>program</code> never runs — there is no <code>Database</code> to hand it — and the effect fails with the construction error instead.</p>
+<p>The trap is expecting <code>provide</code> to be a safe boundary where "dependencies come from somewhere, so problems there are someone else's". It is not. The error simply moves from "this layer may fail" to "this effect may fail, at the point of the provide". Recovery is <code>Layer.catch*</code> on the layer, or an effect-level handler around the whole provided result.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the tag you didn't name</span><code>Database.layer.pipe(Layer.catchTag("DatabaseConfigError", () =&gt; Database.memoryLayer))</code> recovers that one tag. Six months later the layer can also fail with <code>HostUnreachable</code>. What happens to that error?</summary>
+<div class="answer">
+<p>It keeps failing through, unchanged. <code>catchTag</code> subtracts only the named tag from the error channel, so <code>HostUnreachable</code> remains in <code>Layer&lt;Database, HostUnreachable, …&gt;</code> and the caller still has to deal with it.</p>
+<p>This looks like a limitation and is the opposite. The blunt alternative, <code>Layer.catch</code>, would silently route the new failure into the in-memory fallback — hiding a real "the host is gone" behind a memory database that appears to work. <code>catchTag</code> refuses to make that choice for you, which is why it is the precise option even though <code>catch</code> reads as simpler. Same shape as <a href="0019-selective-recovery.html">Lesson 19</a>'s selective recovery: naming what you handle is what lets everything else stay honest.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · what does <code>orDie</code> actually do?</span><code>Database.layer.pipe(Layer.orDie)</code> has type <code>Layer&lt;Database, never, Config&gt;</code>. Did you just make construction safe?</summary>
+<div class="answer">
+<p>No — you made it <em>fatal</em>. <code>orDie</code> converts the construction failure into a defect, an unrecoverable crash, and erases it from the type. The <code>never</code> does not mean "cannot fail"; it means "callers cannot help, and the type will no longer warn them".</p>
+<p>The name suggests recovery, so the misread is natural: "no error channel, so it must not fail". In fact the effect still fails catastrophically — it just fails on the channel callers were never allowed to handle. Use it when there is genuinely no meaningful recovery (a required production env var should kill the process loudly), not as a way to make a stubborn type error go away. That converts a handled failure into a pager alert.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · retry, then fall back — and what runs between?</span><code>make</code> retries the connect three times, and an outer <code>Layer.catch</code> supplies an in-memory fallback. If all attempts fail <em>after the first attempt already opened a connection</em>, when does that connection close?</summary>
+<div class="answer">
+<p>Before the fallback is acquired. If the failed layer had already acquired resources, their finalizers run <em>before</em> the fallback layer is built, so a half-built service never leaks into the recovery path.</p>
+<p>It also clarifies the division of labour. The in-<code>make</code> <code>Effect.retry</code> decides <em>whether construction fails at all</em> — "try the flaky connect a few more times". The outer <code>Layer.catch</code> decides <em>what happens if it does</em> — "use memory instead". They are not competitors; a resilient layer usually has both, and this question is how you keep them apart.</p>
+</div>
+</details>
+
+<h2>10. Check yourself</h2>
 
 <div class="quiz" data-answer="0">
   <p class="q">1. In <code>Layer&lt;Out, Error, In&gt;</code>, the <code>Error</code> describes…</p>
@@ -172,7 +207,7 @@ const runnable = Effect.provide(program, Database.layer)
   <div class="feedback"></div>
 </div>
 
-<h2>10. Primary source</h2>
+<h2>11. Primary source</h2>
 <p>Read the <a href="https://effect.website/docs/v4/requirements-management/layers.md#error-handling">Effect docs — Error Handling in Layers</a>. The <code>catch</code> example there is the exact shape you just practiced. For the full combinator surface, the source is in <code>packages/effect/src/Layer.ts</code> at the pinned version (effect@4.2.1).</p>
 
 <div class="callout">Still shaky on any question? Tell me which number and what you picked — I'll walk the exact case, as in Lessons 7 and 8. And on the mission: this closes the "explain the error channel" gap; the natural next topic is <a href="https://effect.website/docs/v4/requirements-management/layers.md#converting-a-layer-to-an-effect"><code>Layer.launch</code></a> and scoped services — what happens to those finalizers when the app shuts down.</div>

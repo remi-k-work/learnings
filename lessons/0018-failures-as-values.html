@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 18 — Failures as Values · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 18 · Error Management</p>
+<h1>Failures as values</h1>
+<p class="muted">Goal: turn the typed error channel into ordinary data — <code>Result</code>, <code>Option</code>, <code>Exit</code> — and fold it without committing to a recovery strategy yet.</p>
+
+<p><a href="0017-the-two-channels.html">Lesson 17</a> gave you the two channels. <code>catch</code> answers <em>"what do I do instead?"</em>, but often you don't want to decide that yet — you just want to <em>look</em> at the failure. Effect lets you move the error into the success channel as a value, so plain <code>if</code> logic can inspect it. Four shapes do this: <code>result</code>, <code>option</code>, <code>exit</code>, and a fold via <code>match</code>. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+
+<h2>1. Why make failure a value?</h2>
+<p>The payoff is in the type: these operators <strong>empty the error channel</strong>. The outcome can no longer fail, so the compiler stops asking you to handle it — you handle it by reading a value instead. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<div class="diagram">Effect&lt;A, E, R&gt;  ──result──►  Effect&lt;Result&lt;A, E&gt;, never, R&gt;
+                ──option──►  Effect&lt;Option&lt;A&gt;,     never, R&gt;
+                ──exit────►  Effect&lt;Exit&lt;A, E&gt;,    never, R&gt;
+                ──match───►  folds both channels into one Effect&lt;B, never, R&gt;</div>
+
+<h2>2. <code>result</code> — the typed failure, as data</h2>
+<p><code>Effect.result</code> wraps either outcome in a <code>Result&lt;A, E&gt;</code>: <code>Success</code> holds the value in <code>.success</code>, <code>Failure</code> holds the error in <code>.failure</code>. Rewriting a failure into a value keeps the error's identity intact — you can still read its <code>_tag</code> and fields. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Result, Schema } from "effect"
+
+class UserNotFound extends Schema.TaggedError&lt;UserNotFound&gt;()("UserNotFound", {
+  userId: Schema.String
+}) {}
+
+declare const findUser: (id: string) =&gt; Effect.Effect&lt;string, UserNotFound&gt;
+
+//        Effect&lt;Result&lt;string, UserNotFound&gt;, never&gt;
+const checked = Effect.result(findUser("2"))
+
+const message = Effect.gen(function* () {
+  const outcome = yield* checked
+  if (Result.isFailure(outcome)) {
+    return `no user ${outcome.failure.userId}`   // the typed error, as plain data
+  }
+  return `hello ${outcome.success}`
+})</code></pre>
+<p>Prefer the pure fold when you don't need statements — <code>Result.match</code> mirrors the one you'll see on Effects below:</p>
+<pre><code class="language-typescript">const label = Result.match(outcome, {
+  onFailure: (error) =&gt; `missing ${error.userId}`,
+  onSuccess: (name) =&gt; `found ${name}`
+})</code></pre>
+
+<h2>3. <code>option</code> — when every failure means "absent"</h2>
+<p><code>Effect.option</code> discards the error value entirely: success becomes <code>Option.some(value)</code>, any typed failure becomes <code>Option.none()</code>. Reach for it only when all failures collapse to the same meaning ("not there"); if the error value matters, use <code>result</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Option } from "effect"
+
+Effect.runSync(Effect.option(Effect.succeed(1)))     // =&gt; Option.some(1)
+Effect.runSync(Effect.option(Effect.fail("gone")))   // =&gt; Option.none()</code></pre>
+
+<h2>4. <code>exit</code> — the complete outcome</h2>
+<p><code>result</code> and <code>option</code> only capture <strong>typed</strong> failures. A defect or an interruption still rips through the fiber. <code>Effect.exit</code> goes further: it captures the whole <code>Exit&lt;A, E&gt;</code>, whose failure branch carries the full <code>Cause</code> — typed failures, defects, and interruptions alike. <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Cause, Effect, Exit } from "effect"
+
+const exit = Effect.runSyncExit(Effect.exit(Effect.die("boom")))  // a defect
+
+const crashed = Exit.isFailure(exit) &amp;&amp; Cause.hasDies(exit.cause)
+// =&gt; true</code></pre>
+<p>Because it sees everything, <code>exit</code> is the natural tool at tests and application boundaries — anywhere you need an explicit value for <em>every</em> possible outcome.</p>
+
+<h2>5. <code>match</code> — fold both channels into one</h2>
+<p>Sometimes you don't want a wrapper type at all; you want to collapse success and failure into a single value right now. <code>Effect.match</code> takes pure handlers and the resulting effect can no longer fail. Use <code>matchEffect</code> when a handler itself needs to perform effects. <a href="https://effect.website/docs/v4/error-management/matching.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+declare const findUser: (id: string) =&gt; Effect.Effect&lt;string, UserNotFound&gt;
+
+const message = findUser("2").pipe(
+  Effect.match({
+    onFailure: (error) =&gt; `missing ${error.userId}`,
+    onSuccess: (name) =&gt; `found ${name}`
+  })
+)
+// Effect&lt;string, never&gt; — the error channel is gone</code></pre>
+<p>When the failure handler needs the whole <code>Cause</code> — so defects and interruptions are visible — swap in <code>matchCause</code> (and <code>matchCauseEffect</code> for effectful handlers). <code>match</code> itself is blind to defects: they bypass its handler. <a href="https://effect.website/docs/v4/error-management/matching.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Cause, Effect } from "effect"
+
+const status = operation.pipe(
+  Effect.matchCause({
+    onFailure: (cause) =&gt; (Cause.hasDies(cause) ? "crashed" : "failed"),
+    onSuccess: () =&gt; "ok"
+  })
+)</code></pre>
+
+<h2>6. <code>flip</code> and <code>ignore</code></h2>
+<p><code>Effect.flip</code> swaps the success and typed-error channels. It is handy in tests — a failing effect becomes a <em>successful</em> one carrying the error, so you can assert on it directly. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">// Effect&lt;UserNotFound, string&gt; — the error is now the success value
+const flipped = Effect.flip(findUser("2"))</code></pre>
+<p><code>Effect.ignore</code> discards the success value and recovers from typed errors, yielding <code>Effect&lt;void, never, R&gt;</code> — but it preserves defects and interruptions. <code>ignoreCause</code> discards <em>every</em> cause, defects included; use it sparingly, since it can hide bugs. <a href="https://effect.website/docs/v4/error-management/matching.md">[docs]</a></p>
+<pre><code class="language-typescript">Effect.ignore(Effect.fail("gone"))            // void — typed error recovered
+Effect.runSyncExit(Effect.ignore(Effect.die("boom")))  // =&gt; Exit.die("boom") preserved
+Effect.ignoreCause(Effect.die("boom"))        // void — even the defect is gone</code></pre>
+<div class="callout"><strong>Rule of thumb:</strong> turning a failure into a value is not the same as recovering from it. <code>result</code>/<code>option</code>/<code>exit</code>/<code>match</code> make the outcome <em>inspectable</em>; you still choose what to do with it. That choice — <code>catch</code>, <code>catchTag</code>, fallbacks — is the next lesson.</div>
+
+<h2>7. Picking the operator</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th><th>You get</th></tr>
+<tr><td>Inspect the typed error as data</td><td><code>result</code></td><td><code>Result&lt;A, E&gt;</code></td></tr>
+<tr><td>Treat any typed failure as "no value"</td><td><code>option</code></td><td><code>Option&lt;A&gt;</code></td></tr>
+<tr><td>Inspect <em>everything</em>, defects and interruptions included</td><td><code>exit</code></td><td><code>Exit&lt;A, E&gt;</code> (full <code>Cause</code>)</td></tr>
+<tr><td>Collapse both channels to one value now</td><td><code>match</code> / <code>matchEffect</code></td><td>your folded type, <code>E = never</code></td></tr>
+<tr><td>Collapse using the full <code>Cause</code></td><td><code>matchCause</code> / <code>matchCauseEffect</code></td><td>your folded type</td></tr>
+<tr><td>Move the error into the success channel</td><td><code>flip</code></td><td><code>Effect&lt;E, A&gt;</code></td></tr>
+<tr><td>Keep going, discarding value and typed errors</td><td><code>ignore</code></td><td><code>Effect&lt;void, never&gt;</code></td></tr>
+<tr><td>Keep going, discarding every failure cause</td><td><code>ignoreCause</code></td><td><code>Effect&lt;void, never&gt;</code></td></tr>
+</table>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. <code>Effect.result</code> turns a typed failure into…</p>
+  <button class="opt">a value of type Result</button>
+  <button class="opt">a value of type Option</button>
+  <button class="opt">a value of type Cause</button>
+  <button class="opt">a value of type Exit</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">2. <code>Effect.exit</code> keeps the whole <code>Cause</code>, so unlike <code>result</code> it…</p>
+  <button class="opt">ignores defects and interruptions entirely</button>
+  <button class="opt">converts defects into typed errors</button>
+  <button class="opt">tracks defects and interruptions too</button>
+  <button class="opt">discards the typed error channel</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>matchCause</code> differs from <code>match</code> because its failure handler receives…</p>
+  <button class="opt">just the typed error value</button>
+  <button class="opt">a Result wrapping the failure</button>
+  <button class="opt">an Option representing missing value</button>
+  <button class="opt">the complete Cause of failure</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. <code>Effect.option</code> maps any typed failure to…</p>
+  <button class="opt">Result.failure(), keeping the error value</button>
+  <button class="opt">Option.none(), dropping the error value</button>
+  <button class="opt">Option.some(), keeping the error value</button>
+  <button class="opt">Result.success(), dropping the error value</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/matching.md">Matching</a> and <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">Error Channel Operations</a>. The <code>result</code>/<code>option</code> and <code>exit</code> sections live in <a href="https://effect.website/docs/v4/error-management/expected-errors.md">Expected Errors</a> and <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">Unexpected Errors</a>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>. Next up: <strong>selective recovery</strong> — <code>catch</code>, <code>catchTag</code>, <code>catchTags</code>, <code>catchIf</code>, and fallbacks. Back to <a href="0017-the-two-channels.html">Lesson 17</a> if the two channels still feel fuzzy.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when would I pick <code>exit</code> over <code>result</code> in a test?" is a great next question.</div>
+
+<footer>Lesson 18 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

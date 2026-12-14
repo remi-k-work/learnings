@@ -98,7 +98,34 @@ Effect.runSync(Effect.provide(Config, ConfigLive)) // => "https://api.example.co
 <li><strong>Failures (Lesson 9):</strong> with <code>unwrap</code>, config errors surface at construction, so <code>Layer.catch</code> / <code>orDie</code> apply to them just like any other construction failure.</li>
 </ul>
 
-<h2>7. Check yourself</h2>
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Three decisions about when the choice is actually made — and what it costs.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · which one can fail?</span>You want to pick a layer based on an env var. With <code>Layer.suspend</code> you read the env var inside the factory; with <code>Layer.unwrap</code> you read it using <code>Config</code>. Which choice can add an error to the layer's type?</summary>
+<div class="answer">
+<p><code>Layer.unwrap</code>. Its effect can fail, and that failure joins the layer's construction error: <code>Effect&lt;Layer&lt;A, E1, R1&gt;, E, R&gt; → Layer&lt;A, E | E1, …&gt;</code>. The <code>suspend</code> factory returns a plain <code>Layer</code>; it cannot fail, so nothing new appears in the error channel.</p>
+<p>This is the decision in one question, and it cuts both ways. If the choice needs a fallible <code>Config</code> read, <code>unwrap</code> is correct and the surfaced error is honest — <code>Layer.catch</code>/<code>orDie</code> can handle it. If the choice is a plain synchronous value, <code>suspend</code> avoids inventing a failure that is not really there. Reaching for <code>suspend</code> to do something fallible means you will soon want to <code>yield*</code> inside it — the signal to switch tools.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · when does the factory run?</span><code>Layer.suspend(() =&gt; useProd ? prodLayer : devLayer)</code>, defined at module scope. When is that ternary evaluated?</summary>
+<div class="answer">
+<p>At the layer's first build — not at module load, and not on every use. The result is then memoized with normal sharing semantics, so subsequent builds against the same <code>MemoMap</code> reuse it.</p>
+<p>The name invites the wrong guess twice. "Suspend" sounds like it defers to <em>each request</em>, but it is once per build. And because the definition sits at module scope, it is easy to assume the ternary ran during import — which would defeat the purpose (a module-initialization or import-cycle hazard). The whole point is that naming the layer does not run the branch; building it does.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · whose requirements end up in the type?</span><code>Layer.unwrap(effectOfLayer)</code> — does the resulting <code>In</code> come from the inner layer that gets chosen, from the outer effect, or both?</summary>
+<div class="answer">
+<p>Both — minus the scope: <code>In = R1 | Exclude&lt;R, Scope.Scope&gt;</code>, where <code>R1</code> is the chosen layer's requirements and <code>R</code> is the outer effect's. The error is a union too: <code>E | E1</code>.</p>
+<p>The tempting answer is "only the inner layer's requirements, since that is the real dependency". But the effect that <em>does the choosing</em> is itself construction work that may need services — reading <code>Config</code>, asking another service — and it runs inside the layer's own scope, hence the <code>Exclude&lt;R, Scope.Scope&gt;</code>. A config-driven <code>unwrap</code> can therefore legitimately require the service needed to read the config, and it will show up honestly in <code>In</code>.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
 
 <div class="quiz" data-answer="2">
   <p class="q">1. <code>Layer.suspend(() =&gt; layer)</code> evaluates its callback…</p>
@@ -136,7 +163,7 @@ Effect.runSync(Effect.provide(Config, ConfigLive)) // => "https://api.example.co
   <div class="feedback"></div>
 </div>
 
-<h2>8. Primary source</h2>
+<h2>9. Primary source</h2>
 <p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/03_services/20_layer-unwrap.ts"><code>20_layer-unwrap.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>MessageStore</code> above is its shape. Then skim <a href="https://effect.website/docs/v4/requirements-management/layers.md">Managing Layers (v4)</a> for how these layers slot into <code>merge</code> / <code>provide</code>. Signatures verified against <code>packages/effect/src/Layer.ts</code> at effect@4.2.1 (<code>suspend</code>, <code>unwrap</code>).</p>
 
 <div class="callout">Missed a quiz question? Tell me the number and your pick and I'll trace the exact case, as in Lessons 7 and 8. Next up is the other natural follow-on: <a href="0012-testing-with-mock-layers.html">testing services with mock layers</a> — where the "methods require nothing" rule from Lesson 1 finally pays off.</div>

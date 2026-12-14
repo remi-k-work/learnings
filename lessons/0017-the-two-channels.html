@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 17 — The Two Channels · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 17 · Error Management</p>
+<h1>The two channels</h1>
+<p class="muted">Goal: read <code>Effect&lt;A, E, R&gt;</code> and know that the <code>E</code> is a precise, recoverable contract — while bugs live somewhere else entirely.</p>
+
+<p>Effect splits failure in two. One kind is written into the type: <strong>expected errors</strong>. The other is invisible to the type but tracked at runtime: <strong>defects</strong>. Getting this split right is the whole foundation — everything later (recovery, matching, retrying) depends on knowing which side a failure is on. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+
+<h2>1. The type has a place for failure</h2>
+<div class="diagram">        ┌─── Success value
+        │        ┌─── Typed failures a caller can recover from
+        │        │      ┌─── Requirements
+        ▼        ▼      ▼
+Effect&lt;Success, Error, Requirements&gt;</div>
+<p>The middle parameter is <em>not</em> "exceptions". It is the exact union of failures this effect can produce — the ones a caller is expected to be able to do something about. Reading it tells you what you are allowed to recover from. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+
+<h2>2. <code>Effect.fail</code> puts a value in that channel</h2>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+const ok = Effect.succeed(1)         // Effect&lt;number&gt;
+const gone = Effect.fail("missing")  // Effect&lt;never, string&gt;
+
+// Construction can also be deferred until the effect runs:
+const later = Effect.failSync(() =&gt; new Error("built at run time"))</code></pre>
+<p>Inside <code>Effect.gen</code>, a failure short-circuits: the first <code>yield*</code> that fails ends the generator, and nothing after it runs.</p>
+
+<h2>3. Give failures a name with a tagged error</h2>
+<p>A bare string is fine in a toy, but real programs need an error <em>vocabulary</em>. The standard way is <code>Schema.TaggedError</code>, which gives each error a <code>_tag</code> and makes it part of a discriminated union: <a href="https://effect.website/docs/v4/error-management/yieldable-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+export class UserNotFound extends Schema.TaggedError&lt;UserNotFound&gt;()("UserNotFound", {
+  userId: Schema.String
+}) {}
+
+const findUser = (id: string): Effect.Effect&lt;string, UserNotFound&gt; =&gt;
+  id === "1"
+    ? Effect.succeed("Alice")
+    : Effect.fail(new UserNotFound({ userId: id }))</code></pre>
+<p>The <code>_tag</code> (<code>"UserNotFound"</code>) is what lets a caller catch exactly this error and nothing else. When schema validation is overkill, the lightweight <code>Data.TaggedError</code> is the same shape without it; <code>Data.Error</code> drops the tag too. <a href="https://effect.website/docs/v4/error-management/yieldable-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Data } from "effect"
+
+class Timeout extends Data.TaggedError("Timeout")&lt;{
+  readonly afterMs: number
+}&gt; {}</code></pre>
+<p>Following <code>AGENTS.md</code>, this series leads with <code>Schema.TaggedError</code> (validated, serializable, the ai-docs default) and reaches for <code>Data.TaggedError</code> for throwaway or hot-path errors.</p>
+
+<h2>4. Errors are yieldable</h2>
+<p>Tagged error instances can be yielded directly in <code>Effect.gen</code>. The two forms below are identical — the shorthand just reads better. <a href="https://effect.website/docs/v4/error-management/yieldable-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">const findUser = (id: string): Effect.Effect&lt;string, UserNotFound&gt; =&gt;
+  Effect.gen(function* () {
+    if (id !== "1") {
+      // same as: return yield* Effect.fail(new UserNotFound({ userId: id }))
+      return yield* new UserNotFound({ userId: id })
+    }
+    return "Alice"
+  })</code></pre>
+<div class="callout"><strong>Unique tags matter.</strong> <code>Effect.catchTag</code> matches by comparing the <code>_tag</code> string, and TypeScript narrows unions the same way — but neither can stop two classes from sharing a tag. Unique tags are your responsibility. <a href="https://effect.website/docs/v4/error-management/yieldable-errors.md">[docs]</a></div>
+
+<h2>5. Composing unions the error types</h2>
+<p>You don't list error types by hand. Composing effects merges their channels automatically, so the type always tells the truth about what can fail. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">declare const validate: Effect.Effect&lt;string, InvalidInput&gt;
+declare const load: (id: string) =&gt; Effect.Effect&lt;string, UserNotFound&gt;
+
+// TypeScript infers:  Effect&lt;string, InvalidInput | UserNotFound&gt;
+const program = Effect.gen(function* () {
+  const id = yield* validate   // fails here ⇒ `load` never runs
+  return yield* load(id)
+})</code></pre>
+
+<h2>6. The other channel: defects</h2>
+<p>Not every failure belongs in <code>E</code>. A bug or a violated invariant is a <strong>defect</strong>: it terminates the fiber and is tracked in the runtime <code>Cause</code>, but never appears in the type. <code>Effect.die</code> creates one, and its error channel stays <code>never</code>. <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">const divide = (a: number, b: number): Effect.Effect&lt;number&gt; =&gt;
+  b === 0
+    ? Effect.die(new Error("Cannot divide by zero"))  // a defect, E = never
+    : Effect.succeed(a / b)</code></pre>
+<p>Exceptions thrown while evaluating Effect callbacks — for example inside <code>Effect.sync</code> — become defects too. And you can promote a typed error into a defect — useful at a boundary where the error is truly unrecoverable: <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">// Effect&lt;Config&gt; — the error channel is emptied
+const startup = loadConfig.pipe(Effect.orDie)</code></pre>
+
+<h2>7. Which side does a failure belong on?</h2>
+<table>
+<tr><th>Situation</th><th>Model as</th><th>Why</th></tr>
+<tr><td>Caller can act on it (validation, not-found, rate limit)</td><td>Typed error in <code>E</code></td><td>Part of the contract; a caller can <code>catchTag</code> and recover</td></tr>
+<tr><td>A bug or violated invariant</td><td>Defect via <code>Effect.die</code></td><td>Should be reported and crash, not silently recovered</td></tr>
+<tr><td>Work was cancelled</td><td>Interruption</td><td>Not an error at all — a separate <code>Cause</code> reason</td></tr>
+</table>
+<div class="callout"><strong>Rule of thumb:</strong> if a caller could reasonably <em>do something</em> about the failure, it goes in <code>E</code>. If it means the program is incorrect, make it a defect. Don't catch defects except at an application boundary.</div>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. The <code>E</code> in <code>Effect&lt;A, E, R&gt;</code> is…</p>
+  <button class="opt">the set of recoverable typed failures</button>
+  <button class="opt">a list of possibly thrown exceptions</button>
+  <button class="opt">the requirements needed before running it</button>
+  <button class="opt">the success value produced when finished</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. <code>Effect.die(...)</code> differs from <code>Effect.fail(...)</code> because a defect…</p>
+  <button class="opt">is tracked within the typed error channel</button>
+  <button class="opt">counts as a normal recoverable business failure</button>
+  <button class="opt">must be declared inside the requirements set</button>
+  <button class="opt">stays outside of the typed error channel</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>yield* new UserNotFound({ userId })</code> in <code>Effect.gen</code> is…</p>
+  <button class="opt">equivalent to calling <code>Effect.fail</code> with it</button>
+  <button class="opt">a syntax error that never compiles</button>
+  <button class="opt">a defect thrown by the runtime</button>
+  <button class="opt">an interruption of the current fiber</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. You should model a failure as a typed error when it is…</p>
+  <button class="opt">a bug that violates an invariant</button>
+  <button class="opt">an impossible branch that never happens</button>
+  <button class="opt">something the caller can recover from</button>
+  <button class="opt">always a defect and never recoverable</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>Read two short pages: <a href="https://effect.website/docs/v4/error-management/expected-errors.md">Expected Errors</a> and <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">Unexpected Errors</a>. The library's own worked example is <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/04_errors/01_error-handling.ts"><code>ai-docs/src/01_effect/04_errors/01_error-handling.ts</code></a>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>. Next: turning these failures into ordinary values you can inspect — <code>result</code>, <code>option</code>, <code>exit</code>, and <code>match</code>.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "what does a defect look like in <code>Cause</code>?" is a great next question.</div>
+
+<footer>Lesson 17 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

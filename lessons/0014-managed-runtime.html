@@ -91,7 +91,34 @@ process.once("SIGTERM", shutdown)</code></pre>
 <li><strong>Lesson 12:</strong> tests still build layers directly; the runtime is for the production edge.</li>
 </ul>
 
-<h2>7. Check yourself</h2>
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Three runtime behaviours that are easy to assume the opposite of.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the layer the runtime refuses</span>You pass <code>TodoRepo.layerWithoutDependencies</code> (<code>Layer&lt;TodoRepo, never, Config&gt;</code>) to <code>ManagedRuntime.make</code>. What does the compiler say, and why?</summary>
+<div class="answer">
+<p>It rejects it. <code>ManagedRuntime.make</code> requires <code>Layer&lt;R, ER, never&gt;</code> — the layer must already be fully wired. The runtime has no place to get <code>Config</code> later, so a leftover requirement is a type error.</p>
+<p>This is <a href="0001-reading-the-layer-type.html">Lesson 1</a>'s "methods require nothing" rule enforced one level up: the runtime is the outermost edge, so it can only accept a closed graph. The wrong instinct is to look for a way to "provide" the missing dependency <em>to the runtime</em> — there is no such call. You wire it before constructing the runtime, e.g. <code>TodoRepo.layerWithoutDependencies.pipe(Layer.provide(ConfigLive))</code>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the failure that sticks</span>The layer's construction fails on the first request (<code>Config</code> missing) and you never fix it. What happens on the next ten requests?</summary>
+<div class="answer">
+<p>They fail the same way, without rebuilding. A <code>ManagedRuntime</code> caches the failed build too, so the layer is not retried on each run.</p>
+<p>This surprises anyone reading "lazy build" as "tries afresh until it succeeds". Lazy here means "deferred to the first run", not "retried per run". For a transient failure the fix is inside the layer — retry the connect in <code>make</code> (<a href="0009-when-layers-fail.html">Lesson 9</a>) — or dispose and create a new runtime. The wrong move is to leave it and assume the next request will try again; it will not, and the service will look permanently down for a reason that has already resolved.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · eager or lazy, and can you come back?</span>Does <code>ManagedRuntime.make(AppLive)</code> build the layer immediately? And after <code>await runtime.dispose()</code>, can you keep using the runtime?</summary>
+<div class="answer">
+<p>It builds <em>lazily</em>, on the first effect run, then caches the context. And no — a disposed runtime cannot be reused; you construct a new one.</p>
+<p>Both answers point at the same design: the runtime is a long-lived owner of the layer's scope (<a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a>). Deferring the build keeps <code>make</code> cheap and puts construction at the first real use; disposing closes the scope for good, because that is what "released" means. A pool closed and then handed to the next request is precisely the bug the lifetime model exists to prevent, so reuse-after-dispose is refused rather than silently misbehaving.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
 
 <div class="quiz" data-answer="0">
   <p class="q">1. <code>ManagedRuntime.make(layer)</code> requires the layer's requirements to be…</p>
@@ -129,7 +156,7 @@ process.once("SIGTERM", shutdown)</code></pre>
   <div class="feedback"></div>
 </div>
 
-<h2>8. Primary source</h2>
+<h2>9. Primary source</h2>
 <p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/04_integration/10_managed-runtime.ts"><code>10_managed-runtime.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>TodoRepo</code> + Hono handler above is its shape, including the memo map and the shutdown handler. The module reference is the <code>ManagedRuntime</code> docs in the Effect API. Signatures verified against <code>ManagedRuntime.d.ts</code> at effect@4.2.1 (<code>make</code>, <code>runPromise</code>, <code>runCallback</code>, <code>dispose</code>, <code>disposeEffect</code>, <code>Symbol.asyncDispose</code>).</p>
 
 <div class="callout">That closes the layer toolkit: define services, wire the graph, share and scope them, choose and key them at runtime, recover from failures, test them with mocks, and now bridge the whole thing to the outside world. Missed a question? Tell me the number and your pick. A natural next step would be <code>ManagedRuntime</code> + <code>LayerMap</code> together (per-tenant pools reached from HTTP handlers), or <code>Layer.forkMemoMap</code> for deliberate isolation.</div>

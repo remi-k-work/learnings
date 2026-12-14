@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 22 — Sandboxing &amp; Cause · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 22 · Error Management</p>
+<h1>Sandboxing &amp; <code>Cause</code></h1>
+<p class="muted">Goal: expose an effect's <em>entire</em> runtime failure — typed errors, defects, and interruptions together — as one value in the error channel, inspect it, and put the error type back afterwards.</p>
+
+<p>Lesson 20 warned you: name the nested field <code>reason</code>, not <a href="0020-nested-reasons.html"><code>cause</code></a>, because <code>Cause</code> means something else. This is that something else. Every lesson so far worked inside the <strong>typed channel</strong> <code>E</code> — but <a href="0017-the-two-channels.html">Lesson 17</a>'s second channel, the runtime <code>Cause</code>, is where defects and interruptions live, and no typed operator can see them. <strong>Sandboxing</strong> is the deliberate move that lifts that whole runtime failure into <code>E</code> as an ordinary value, so the tools you already know can finally inspect it. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+
+<h2>1. The failure the type never showed you</h2>
+<p>An <code>Effect&lt;A, E, R&gt;</code> can fail in three ways. Only one of them is in <code>E</code>. The other two travel beside it, inside the runtime <code>Cause</code>, invisible to <code>catchTag</code> and friends. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<div class="diagram">        what the type promises            what the runtime can hold
+        ────────────────────────          ──────────────────────────
+Effect&lt;A, NetworkError, R&gt;          typed failure   NetworkError
+                                     defect          a thrown exception
+                                     interruption    a cancelled fiber
+
+  Effect.catch / catchTag / mapError ──▶ see only the typed failure
+  Cause                               ──▶ holds all three, as reasons</div>
+<p>So "handle every failure" with a typed operator is a half-truth: it handles every failure <em>the type admits to</em>. To reach the rest you must first widen the error channel to a <code>Cause</code>.</p>
+
+<h2>2. <code>sandbox</code> — lift the <code>Cause</code> into the error channel</h2>
+<p><code>Effect.sandbox</code> changes only the <em>type</em>, not the runtime behavior. The effect still succeeds or fails exactly as before; what changes is that the whole failure now arrives as a <code>Cause&lt;E&gt;</code> value in <code>E</code>, where ordinary operators can read it. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Cause, Effect } from "effect"
+
+const sandboxed = Effect.fail("invalid input").pipe(Effect.sandbox)
+// before: Effect&lt;never, string&gt;
+// after:  Effect&lt;never, Cause&lt;string&gt;&gt;
+
+const program = sandboxed.pipe(
+  Effect.catch((cause) =&gt; {
+    const failure = cause.reasons.find(Cause.isFailReason)
+    return failure === undefined
+      ? Effect.fail(cause)
+      : Effect.succeed(`Recovered from: ${failure.error}`)
+  })
+)
+
+Effect.runSync(program) // =&gt; "Recovered from: invalid input"</code></pre>
+<div class="callout"><strong>Sandboxing is a type-level move, not a recovery.</strong> <code>Effect&lt;A, E, R&gt; → Effect&lt;A, Cause&lt;E&gt;, R&gt;</code> leaves the outcome alone — it simply stops hiding defects and interruptions from the typed operators. And <code>Effect.catch</code> on a sandboxed effect recovers from <em>anything</em> in the cause, defects included, precisely because the defect is now an ordinary typed value. The docstring is explicit that interrupting the fiber running the sandbox in an <em>interruptible</em> region still bypasses the error channel — a signal delivered to your own fiber is not a value you get to catch.</div>
+
+<h2>3. Reading a <code>Cause</code> — it is a flat list of reasons</h2>
+<p>A <code>Cause</code> is not a tree. It is a single <code>reasons</code> array holding any mix of <code>Fail</code> (a typed error), <code>Die</code> (a defect), and <code>Interrupt</code> (a fiber id). Sequential and parallel causes share that one flat array — there are no <code>Sequential</code>/<code>Parallel</code> variants. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<pre><code class="language-typescript">interface Cause&lt;E&gt; { readonly reasons: ReadonlyArray&lt;Reason&lt;E&gt;&gt; }
+type Reason&lt;E&gt; = Cause.Fail&lt;E&gt; | Cause.Die | Cause.Interrupt
+// Fail { error }  ·  Die { defect }  ·  Interrupt { fiberId }</code></pre>
+<p>The <code>Cause</code> module gives you three ways to interrogate it, all covered in the <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>: <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<table>
+<tr><th>Kind</th><th>Helpers</th></tr>
+<tr><td>Guards on a single <em>reason</em></td><td><code>isFailReason</code> · <code>isDieReason</code> · <code>isInterruptReason</code></td></tr>
+<tr><td>Predicates on a whole <em>cause</em></td><td><code>hasFails</code> · <code>hasDies</code> · <code>hasInterrupts</code> · <code>hasInterruptsOnly</code></td></tr>
+<tr><td>Extractors</td><td><code>findError</code> → <code>Result</code> · <code>findErrorOption</code> → <code>Option</code> · <code>findDefect</code> → <code>Result</code></td></tr>
+<tr><td>Render</td><td><code>Cause.pretty(cause)</code> → a readable multi-line string</td></tr>
+</table>
+<p>Because the cause is now the <em>typed</em> error, <a href="0021-transforming-and-observing-errors.html"><code>tapError</code></a> — which observes every typed error — becomes a place to log the full runtime failure without changing the outcome. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Cause, Effect } from "effect"
+
+declare const task: Effect.Effect&lt;string, NetworkError&gt;
+
+const reported = task.pipe(
+  Effect.sandbox,
+  // tapError sees Cause&lt;NetworkError&gt; now — defect and interruption included
+  Effect.tapError((cause) =&gt; Effect.logError(Cause.pretty(cause))),
+  // ...and then we put the original error type back (see section 5)
+  Effect.catch(Effect.failCause)
+)</code></pre>
+
+<h2>4. <code>catchCause</code> — recover with the <code>Cause</code> directly</h2>
+<p>When you only need <em>one</em> recovery step, <code>Effect.catchCause</code> is usually simpler than sandboxing: it hands your handler the same full <code>Cause</code> without first rewriting the error type. The handler may recover from any reason, defects and interruptions included. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Cause, Effect } from "effect"
+
+const program: Effect.Effect&lt;number&gt; = Effect.die("Something went wrong")
+
+const recovered = program.pipe(
+  Effect.catchCause((cause) =&gt;
+    Cause.hasDies(cause)
+      ? Effect.succeed(0)              // a defect, not a typed error
+      : Effect.failCause(cause)         // anything else: re-raise unchanged
+  )
+)
+// Effect&lt;number, never&gt; — the defect was turned into a value</code></pre>
+<div class="callout"><strong>Order matters.</strong> Unlike sandboxing, <code>catchCause</code> replaces the whole error channel with your handler's <code>E</code>. If you want to keep the possibility of failing, re-raise with <code>Effect.failCause(cause)</code> in the branch you did not handle — as above. The sibling <code>Effect.catchDefect</code> is narrower: it fires only on defects (and on any cause that <em>also contains</em> a defect, where typed handlers would skip it).</div>
+
+<h2>5. Put the original error type back — <code>Effect.catch(Effect.failCause)</code></h2>
+<p>Once you have finished cause-level handling, you usually want <code>Effect&lt;A, E, R&gt;</code> again, not <code>Effect&lt;A, Cause&lt;E&gt;, R&gt;</code>. The idiom is a one-liner: recover the leftover <code>Cause</code> by re-failing with it. <code>Effect.failCause</code> takes a <code>Cause&lt;E&gt;</code> and produces <code>Effect&lt;never, E&gt;</code>, so catching it restores the original channel exactly. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Exit } from "effect"
+
+const sandboxed = Effect.fail("invalid input").pipe(Effect.sandbox)
+const restored = sandboxed.pipe(Effect.catch(Effect.failCause))
+
+Effect.runSyncExit(restored) // =&gt; Exit.fail("invalid input")</code></pre>
+<div class="diagram">          Effect&lt;A, NetworkError, R&gt;
+                     │  Effect.sandbox
+                     ▼
+          Effect&lt;A, Cause&lt;NetworkError&gt;, R&gt;
+                     │  inspect / log / recover some reasons
+                     ▼
+          Effect&lt;A, Cause&lt;NetworkError&gt;, R&gt;   (still failing)
+                     │  Effect.catch(Effect.failCause)
+                     ▼
+          Effect&lt;A, NetworkError, R&gt;           (type restored)</div>
+<p>The round trip is lossless: <code>sandbox</code> widens, <code>catch(failCause)</code> narrows, and the reason order inside the <code>Cause</code> is preserved throughout.</p>
+
+<h2>6. Boundaries: where sandboxing belongs</h2>
+<p>Sandboxing makes defects reachable, but that is a <em>supervision</em> ability, not an everyday one. Defects are bugs and violated invariants; recovering from them silently in the middle of your business logic hides real problems. Reserve cause-level handling for the places whose job is to decide what happens when something unexpected escapes — a top-level request handler, a worker loop, a plugin loader. <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">[docs]</a></p>
+<div class="callout"><strong>The interruption trap.</strong> An interruption is not a failure — it is a cancellation, usually because the caller no longer wants the result. At a boundary, <em>detect and re-propagate</em> it (<code>hasInterruptsOnly</code> / <code>isInterruptReason</code>) rather than logging it as a crash. If you turn an interruption into a "handled" success, you have quietly broken cancellation for everything above you.</div>
+<p>And keep the layering straight: <code>catchTag</code>/<code>catchTags</code> remain the right tool for <em>expected</em> errors. Sandbox only when the question is "what escaped?", not "which known error happened?".</p>
+
+<h2>7. Picking the tool</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th><th>Error channel</th></tr>
+<tr><td>Expose the whole runtime failure for inspection</td><td><code>Effect.sandbox</code></td><td><code>E</code> becomes <code>Cause&lt;E&gt;</code></td></tr>
+<tr><td>Recover once, given the <code>Cause</code></td><td><code>Effect.catchCause(h)</code></td><td>the handler's <code>E</code></td></tr>
+<tr><td>Recover defects only</td><td><code>Effect.catchDefect(h)</code></td><td>handler's <code>E</code>, plus the rest</td></tr>
+<tr><td>Restore the original typed error</td><td>then <code>Effect.catch(Effect.failCause)</code></td><td>back to <code>E</code></td></tr>
+<tr><td>Observe without recovering</td><td><code>tapCause</code> / <code>tapDefect</code> / <code>tapError</code></td><td>unchanged</td></tr>
+<tr><td>Handle a known, expected error</td><td><code>catchTag</code> / <code>catchTags</code></td><td>shrinks by the tag</td></tr>
+</table>
+<p>The last two rows are the point of the exercise: most of the time, sandboxing is unnecessary because you are handling errors that were never hidden. Reach for it only when the type genuinely did not tell you what happened. <a href="https://effect.website/docs/v4/error-management/sandboxing.md">[docs]</a></p>
+
+<h2>8. Drills — predict first, then reveal</h2>
+<p>Five situations — one of them will feel familiar from Effect v3, and that is the trap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · what sandbox actually does</span>Two programs: <code>Effect.fail("invalid input")</code>, and <code>Effect.fail("invalid input").pipe(Effect.sandbox)</code>. You run both with <code>Effect.runSyncExit</code>. Do they differ at runtime — and what changed?</summary>
+<div class="answer">
+<p>Neither succeeds. Both fail. What changed is only the <em>type</em>: the second one's error channel is <code>Cause&lt;string&gt;</code> instead of <code>string</code>.</p>
+<p><code>sandbox</code> is a type-level move (<code>Effect&lt;A, E, R&gt; → Effect&lt;A, Cause&lt;E&gt;, R&gt;</code>), not a recovery. It catches nothing, handles nothing, and suppresses nothing — it simply stops hiding defects and interruptions from the typed operators, by presenting the whole runtime failure as one value.</p>
+<p>This is why the payoff is easy to misremember. You do not sandbox <em>instead of</em> handling; you sandbox so that handling becomes <em>possible</em>. On a sandboxed effect, a plain <code>Effect.catch</code> recovers from anything in the cause — defects included — precisely because at that point they are ordinary typed values. Nothing about the effect's behavior changed; the vocabulary available to you did.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · one reason, or a tree?</span>You remember Effect v3's <code>Cause</code>, with its <code>Sequential</code> and <code>Parallel</code> nodes, and you go looking for them in a v4 cause. A program failed with a typed error <em>and</em> had a defect. What is in <code>cause.reasons</code>?</summary>
+<div class="answer">
+<p>A flat array of two entries, in order — one <code>Fail</code> holding the typed error, one <code>Die</code> holding the defect. There are no <code>Sequential</code>/<code>Parallel</code> variants to find.</p>
+<pre><code class="language-typescript">interface Cause&lt;E&gt; { readonly reasons: ReadonlyArray&lt;Reason&lt;E&gt;&gt; }
+type Reason&lt;E&gt; = Cause.Fail&lt;E&gt; | Cause.Die | Cause.Interrupt
+// Fail { error }  ·  Die { defect }  ·  Interrupt { fiberId }</code></pre>
+<p>v4 dropped the tree. Sequential and parallel failures now share one array, which is why the whole set of helpers is array-shaped — <code>isFailReason</code>, <code>hasDies</code>, <code>findError</code>, <code>Cause.pretty</code>. If you have v3 instincts here, they will send you looking for structure that is not there.</p>
+<p>And an interruption is a reason too — a fiber id, not an error. That matters in the next card but one.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the defect that eats your handler</span>An effect can fail with a typed <code>NetworkError</code>, and you have <code>Effect.catchTag("NetworkError", h)</code> in place. On one particular run, a bug in a finalizer <em>also</em> throws, so the cause holds both a typed fail and a defect. Does <code>h</code> run?</summary>
+<div class="answer">
+<p>No. When a cause contains a defect, typed handlers are <strong>skipped</strong>, and the typed errors in that cause are converted to defects — preserving reason order and interrupts. The v4 docs put it bluntly: "defects always take precedence" (<code>Effect.ts:6100</code>).</p>
+<p>That is exactly why <code>catchDefect</code> is documented as firing "on any cause that also contains a defect" — it is the operator that still gets a turn when the typed ones are skipped.</p>
+<p>The asymmetry is worth memorising, because it is not symmetrical. A cause holding a defect <em>and</em> a typed error skips the typed handler. A cause holding an <em>interruption</em> and a typed error does not — recovery still proceeds. So interruptions and defects both sit outside <code>E</code>, but they behave differently the moment you try to handle a mixed cause. If you have never seen this rule, note the practical upshot: a bug anywhere in the failure path can turn a perfectly handled <code>NetworkError</code> into an unhandled crash — and it will look like your handler was never wired up.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the cancellation you quietly cancelled</span>At a request boundary you write <code>Effect.catchCause((cause) =&gt; Effect.succeed(0))</code>, reasoning that "0 is the safe answer whenever anything goes wrong". A caller cancels the request. What happens?</summary>
+<div class="answer">
+<p>It depends on how the interruption reaches you — and the difference matters.</p>
+<p>If the <em>caller</em> interrupts your fiber, your handler never runs: a signal delivered to your own fiber in an interruptible region bypasses the error channel. It is not a value you get to catch. But if the interrupt arrives as a <em>reason inside the cause</em> — a forked child was cancelled, say — then <code>catchCause</code> would happily catch it and turn a cancellation into <code>succeed(0)</code>.</p>
+<p>That second case breaks cancellation for everything above you. An interruption is not a failure; it means "the caller no longer wants the result". Reporting a success is a lie, and it hides the fact that your caller's cancellation was never honored.</p>
+<p>The good version of this handler inspects before it decides:</p>
+<pre><code class="language-typescript">Effect.catchCause((cause) =&gt;
+  Cause.hasInterruptsOnly(cause)
+    ? Effect.failCause(cause)   // re-propagate: this is a cancellation
+    : /* genuine supervision of a defect or typed failure */
+      Effect.succeed(0)
+)</code></pre>
+<p>Which is the boundary rule in general: at the edge, defects get supervised and interruptions get <em>re-raised</em>. A catch-all at a boundary is only safe if it distinguishes the two.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · claim only what the round trip gives you</span>A teammate wants to log the full runtime failure <em>and</em> keep the original error type, so a later layer can still <code>catchTag("NetworkError", …)</code>. They propose three lines: <code>sandbox</code>, <code>tapError(log)</code>, <code>catch(Effect.failCause)</code>. Does a later layer see <code>NetworkError</code>?</summary>
+<div class="answer">
+<p>Yes — that is exactly the idiom, and the round trip is lossless. <code>sandbox</code> widens to <code>Cause&lt;NetworkError&gt;</code>, the tap observes and changes nothing, and <code>Effect.catch(Effect.failCause)</code> narrows back to <code>Effect&lt;A, NetworkError, R&gt;</code> with <em>reason order preserved</em>.</p>
+<p>Two things worth being precise about. The tap works here only because <code>tapError</code> observes every <em>typed</em> error — and after sandboxing, the whole cause <em>is</em> the typed error. That is the trick that makes this three-liner possible. And the restore is <code>Effect.catch(Effect.failCause)</code>, not <code>Cause.pretty</code> or a squashed string: fail the cause back, verbatim, so nothing downstream can tell a round trip happened.</p>
+<p>The claim to avoid is "the log line contains the error". <code>Cause.pretty</code> produces a readable multi-line string — ideal for a log, lossy as a value. Keep the rendering at the log call and the <code>Cause</code> as the thing you re-fail with.</p>
+</div>
+</details>
+
+<h2>9. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Effect.sandbox</code> changes an effect's error channel into…</p>
+  <button class="opt">a Result holding one error</button>
+  <button class="opt">an Option holding the value</button>
+  <button class="opt">a Cause holding every reason</button>
+  <button class="opt">a Schedule retrying the effect</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. On a sandboxed effect, <code>Effect.catch</code> can recover from…</p>
+  <button class="opt">typed errors but never the defects</button>
+  <button class="opt">every kind of reason in cause</button>
+  <button class="opt">only the defects, never typed errors</button>
+  <button class="opt">only interruptions and never typed errors</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. To restore the original error type after sandboxing, use…</p>
+  <button class="opt">Effect.map with Cause.squash</button>
+  <button class="opt">Effect.mapError with Cause.pretty</button>
+  <button class="opt">Effect.exit with Cause.squash</button>
+  <button class="opt">Effect.catch with Effect.failCause</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">4. <code>Effect.catchCause</code> is usually simpler than sandboxing because it hands you…</p>
+  <button class="opt">the complete Cause without any retyping</button>
+  <button class="opt">a typed error and no Cause</button>
+  <button class="opt">only the Exit without any Cause</button>
+  <button class="opt">typed errors but never the defects</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>10. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/sandboxing.md">Sandboxing</a> in the v4 Error Management guide — it shows <code>Effect.sandbox</code> exposing the cause, inspecting reasons with the guards, and restoring the typed channel with <code>Effect.catch(Effect.failCause)</code>. Mirror for offline reading: <code>_scratchpad/error-docs/sandboxing.md</code>. For where defects and interruptions come from in the first place, revisit <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">Unexpected Errors</a>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> (its <em>Cause (flat)</em> section is the cheat sheet for this lesson). Next up: <strong>retrying</strong> — <code>Effect.retry</code> with schedules, retry limits, and the rule that defects and interruptions are never retried. Back to <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> if <code>tapError</code> versus <code>tapCause</code> still feels blurry.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when exactly should I sandbox instead of just using <code>catchCause</code> at the top level?" is a great next question.</div>
+
+<footer>Lesson 22 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

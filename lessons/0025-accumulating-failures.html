@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 25 — Accumulating Failures · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 25 · Error Management</p>
+<h1>Accumulating failures</h1>
+<p class="muted">Goal: when five things are wrong, report all five — not just the first one.</p>
+
+<p><a href="0024-timing-out.html">Lesson 24</a> dealt with the failure that never arrives. This lesson deals with the opposite reflex: quitting at the first problem. Almost every combinator you have met is <strong>fail-fast</strong> — one typed failure ends the whole thing, later work never starts, concurrent siblings are interrupted. For a pipeline that is exactly right. For a checklist it is miserable: the user fixes one typo, submits, waits for the round trip, and only then learns about the second typo. <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">[docs]</a></p>
+
+<h2>1. Fail-fast is a default, not a law</h2>
+<div class="diagram">fail fast  (all, forEach, plain sequencing)
+
+  step 1 ──✔── step 2 ──✘──▶ stop          one complaint at a time,
+                                  the user fixes, retries, waits
+  step 3 never starts
+
+accumulate (validate, partition)
+
+  check 1 ──✔──┐
+  check 2 ──✘──┼──▶ collect ──▶ report     one round trip,
+  check 3 ──✘──┘    all results            every complaint at once</div>
+<p>Fail-fast is the right policy when later steps <em>depend</em> on earlier results: there is no point reserving stock for a card that was declined. It is the wrong policy when the steps are independent <em>checks</em> of the same input. Two questions tell you which situation you are in:</p>
+<ul>
+<li>Do later steps consume the result of earlier steps?</li>
+<li>Would the other work be useless — or harmful — if this one fails?</li>
+</ul>
+<p>Two noes, and you are looking at a checklist. That is when you reach for accumulation.</p>
+
+<h2>2. <code>validate</code> collects every typed error</h2>
+<p><code>Effect.validate</code> applies an effectful function to every element. If all of them succeed it returns all the values; if any fail it fails with <strong>every error as a non-empty array</strong> and throws the successes away. <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class FieldError extends Schema.TaggedError&lt;FieldError&gt;()("FieldError", {
+  field: Schema.String,
+  message: Schema.String
+}) {}
+
+declare const isTaken: (field: string, value: string) =&gt; Effect.Effect&lt;boolean&gt;
+
+const requireUnique = Effect.fn("requireUnique")(function*(field: string, value: string) {
+  const taken = yield* isTaken(field, value)
+  if (taken) {
+    return yield* new FieldError({ field, message: `${value} is already taken` })
+  }
+})
+
+const program = Effect.validate(
+  [
+    { field: "email", value: "ada@example.com" },
+    { field: "handle", value: "ada" },
+    { field: "team", value: "analysis" }
+  ],
+  (input) =&gt; requireUnique(input.field, input.value),
+  { discard: true, concurrency: 3 }
+)
+// Effect&lt;void, Arr.NonEmptyArray&lt;FieldError&gt;&gt;</code></pre>
+<p>Look hard at that error channel, because it is the whole idea. Accumulation does not <em>widen</em> <code>E</code> into <code>FieldError | FieldError | FieldError</code> — that type is just <code>FieldError</code>, and it would tell you nothing. It <strong>lifts</strong> <code>E</code> into an array of <code>E</code>:</p>
+<div class="diagram">            before                        after validate
+
+  E = FieldError                E = NonEmptyArray&lt;FieldError&gt;
+                                     └── [ FieldError, ...FieldError ]
+
+  "one thing is wrong"          "these things are wrong"</div>
+<div class="callout"><strong><code>NonEmptyArray</code> is a promise, not a decoration.</strong> A failure from <code>validate</code> <em>cannot</em> be empty, so inside your handler <code>issues[0]</code> is always defined and there is no <code>if (issues.length === 0)</code> branch to write. The type encodes the guarantee so you do not have to re-check it.</div>
+<p>Two options matter in practice. <code>discard: true</code> drops the successful values when all you want to know is "is this valid" — note the success type becomes <code>void</code>. And <code>concurrency</code> runs the checks in parallel; the default is sequential. <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">[docs]</a></p>
+
+<h2>3. <code>partition</code> keeps both sides</h2>
+<p>Sometimes a partial success is not a failure at all. A bulk import of a CSV should not throw away the 998 good rows because two were malformed — it should report. <code>Effect.partition</code> evaluates every element and returns <code>[passes, fails]</code>. <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class RowError extends Schema.TaggedError&lt;RowError&gt;()("RowError", {
+  line: Schema.Int,
+  message: Schema.String
+}) {}
+
+interface Row {
+  line: number
+  cells: ReadonlyArray&lt;string&gt;
+}
+
+declare const rows: ReadonlyArray&lt;string&gt;
+declare const parseRow: (row: string) =&gt; Effect.Effect&lt;Row, RowError&gt;
+declare const insert: (row: Row) =&gt; Effect.Effect&lt;void, RowError&gt;
+
+const importRow = Effect.fn("importRow")(function*(row: string) {
+  const parsed = yield* parseRow(row)
+  yield* insert(parsed)
+  return parsed
+})
+
+const report = Effect.gen(function*() {
+  const [imported, rejected] = yield* Effect.partition(rows, importRow, {
+    concurrency: 4
+  })
+  yield* Effect.logInfo(`imported ${imported.length}, rejected ${rejected.length}`)
+  return { imported: imported.length, rejected }
+})
+// Effect&lt;{ imported: number; rejected: Array&lt;RowError&gt; }&gt;</code></pre>
+<p>Read the return type: <code>Effect&lt;[passes: Array&lt;B&gt;, fails: Array&lt;E&gt;], never, R&gt;</code>. The error channel is <code>never</code> — typed failures never reach it, they become data. That is the signal that you were not describing a failure at all, you were producing a report. <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">[docs]</a></p>
+<table>
+<tr><th></th><th><code>validate</code></th><th><code>partition</code></th></tr>
+<tr><td>Every element runs</td><td>yes</td><td>yes</td></tr>
+<tr><td>Typed failures end up in <code>E</code></td><td>yes — as a <code>NonEmptyArray</code></td><td>no — <code>E</code> is <code>never</code></td></tr>
+<tr><td>Successful values</td><td>returned, or discarded if anything failed</td><td>always returned</td></tr>
+<tr><td>Use when</td><td>all-or-nothing, but explain everything</td><td>best effort, per-item outcome</td></tr>
+<tr><td>Options</td><td><code>concurrency</code>, <code>discard</code></td><td><code>concurrency</code></td></tr>
+</table>
+
+<h2>4. What accumulation does <em>not</em> catch</h2>
+<p>The implementation is two lines of thinking, and it explains the whole behaviour. <code>validate</code> is <code>partition</code> followed by <code>fail(fails)</code>, and <code>partition</code> is <code>forEach</code> with each element wrapped in <code>Effect.result</code> (<code>internal/effect.ts</code>, <code>validate</code> at line 4912, <code>partition</code> just above it). <code>Effect.result</code> catches <strong>typed</strong> failures. Nothing else.</p>
+<div class="diagram">one element of the checklist fails
+
+  ├─ typed fail  →  collected into the array        ✔ accumulated
+  │
+  ├─ die         →  escapes, siblings interrupted   ✘ not a message
+  │
+  └─ interrupt   →  escapes                         ✘ not a message</div>
+<p>So a defect does not become an extra item in your list of validation issues. It short-circuits the whole thing, interrupts the checks still in flight, and dies. <a href="0022-sandboxing-and-cause.html">Lesson 22</a>'s two channels survive intact: accumulation is a policy for <em>expected</em> errors.</p>
+<div class="callout"><strong>A crash is not a validation message.</strong> If a field check throws a <code>TypeError</code> because of a bug, the honest report is "this program has a bug", not "your form has 4 problems, one of which is <code>undefined is not a function</code>". Keep the two vocabularies separate: typed arrays for expected problems, defects for broken invariants.</div>
+
+<h2>5. Order is kept, positions are lost</h2>
+<p>The failures come back in <em>input</em> order, not completion order — so with concurrency the array still reads like the input. But it is <strong>compacted</strong>: ten password rules with three failures gives you an array of three, and index 0 no longer means "rule 0". The array tells you <em>what</em> went wrong, never <em>where</em>.</p>
+<pre><code class="language-typescript">class FieldError extends Schema.TaggedError&lt;FieldError&gt;()("FieldError", {
+  field: Schema.String, // ← the position lives in the error, not the array index
+  message: Schema.String
+}) {}
+
+// Now these are meaningful again:
+//   issues.map((issue) =&gt; issue.field)
+//   issues.find((issue) =&gt; issue.field === "email")</code></pre>
+<p>This is the one design decision <code>validate</code> forces on you, and it is why the docs' examples use plain strings while production errors carry structure. If the caller needs to point at the offending input, put that identity in the error.</p>
+<p>Concurrency deserves the same care. The default is sequential, which is predictable and slow. <code>{ concurrency: 5 }</code> bounds the fan-out. <code>"unbounded"</code> is only safe when the checks are cheap and independent — five hundred unlimited database round trips in a form handler is how a load spike is born.</p>
+
+<h2>6. Wrap the array once, at the boundary</h2>
+<p>An <code>E</code> of <code>NonEmptyArray&lt;FieldError&gt;</code> is awkward to handle downstream, and for a concrete reason: <code>Effect.catchTag</code> matches on the <code>_tag</code> of <code>E</code>, and an array has none — <code>Types.Tags&lt;NonEmptyArray&lt;FieldError&gt;&gt;</code> is <code>never</code>, so the call does not even typecheck (<code>Types.ts:128</code>). The fix is one transformation at the edge, exactly as <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> taught:</p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class ValidationFailed extends Schema.TaggedError&lt;ValidationFailed&gt;()("ValidationFailed", {
+  issues: Schema.NonEmptyArray(FieldError)
+}) {}
+
+const submit = program.pipe(
+  // program: Effect&lt;void, Arr.NonEmptyArray&lt;FieldError&gt;&gt;
+  Effect.catch((issues) =&gt; Effect.fail(new ValidationFailed({ issues })))
+)
+// Effect&lt;void, ValidationFailed&gt;</code></pre>
+<p>Now the rest of the application can <code>catchTag("ValidationFailed")</code>, the HTTP layer can map it to a 422 with the full list in the body, and the array stays where it belongs: as the payload of a domain error, not as the error channel itself.</p>
+
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Five situations. Commit to an answer before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · pipeline or checklist?</span>Checkout runs three steps: charge the card, reserve the stock, send the receipt. A teammate suggests <code>Effect.validate</code> so customers see every problem at once. Do you agree?</summary>
+<div class="answer">
+<p>No. These are dependent steps with side effects, not independent checks of one value. Failing step 1 makes steps 2 and 3 meaningless, and running them anyway is worse than useless — you would charge a customer for an order that cannot ship.</p>
+<p>The test is a single question: <em>would I want the other work to run after this one fails?</em> For a checklist, yes — the other checks cost nothing and the answers are all valuable. For a checkout, absolutely not. <code>validate</code> is for independence; <code>gen</code> sequencing is for dependence.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the type</span><code>Effect.validate(items, f)</code> where <code>f</code> is <code>Effect&lt;number, FieldError&gt;</code>. What is the error channel of the result?</summary>
+<div class="answer">
+<p><code>Arr.NonEmptyArray&lt;FieldError&gt;</code> — one array, not three errors. Accumulation lifts <code>E</code> rather than unioning it, which is why the same combinator works whether you have three checks or three hundred.</p>
+<pre><code class="language-typescript">// f: Effect&lt;number, FieldError&gt;
+// Effect.validate(items, f) : Effect&lt;Array&lt;number&gt;, Arr.NonEmptyArray&lt;FieldError&gt;&gt;
+// Effect.validate(items, f, { discard: true }) : Effect&lt;void, Arr.NonEmptyArray&lt;FieldError&gt;&gt;</code></pre>
+<p>And because it is <em>non</em>-empty, the "did anything fail" question is already answered by the fact that you are in the failure handler. That is what lets you write <code>issues[0]</code> without a guard.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the boundary wrap</span>Your HTTP handler tries <code>Effect.catchTag("FieldError", ...)</code> on the validated program. Why does that fail, and what is the fix?</summary>
+<div class="answer">
+<p>Because <code>E</code> is now the <em>array</em>. <code>catchTag</code> matches on <code>_tag</code>, and an array has no <code>_tag</code>, so <code>Tags&lt;NonEmptyArray&lt;FieldError&gt;&gt;</code> collapses to <code>never</code> and the call does not typecheck.</p>
+<pre><code class="language-typescript">const submit = program.pipe(
+  Effect.catch((issues) =&gt; Effect.fail(new ValidationFailed({ issues }))),
+  Effect.catchTag("ValidationFailed", (error) =&gt; /* now it matches */ ...)
+)</code></pre>
+<p>The lesson is not "arrays are inconvenient" — it is that an array of issues is a <strong>transport</strong> shape (perfect for a 422 body), while an error type is a <strong>concept</strong> the rest of the application reasons about. Wrap once, at the boundary that owns the vocabulary, and everything downstream stays in domain terms.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · a crash is not a message</span>Five field checks run under <code>Effect.validate</code>. One of them hits a bug and throws a <code>TypeError</code>. How many validation errors does the caller receive?</summary>
+<div class="answer">
+<p>None. A thrown exception is a defect, not a typed failure, and <code>Effect.result</code> — the piece <code>partition</code> builds on — only converts typed failures into data. The defect escapes, the remaining checks are interrupted, and <code>validate</code> dies.</p>
+<p>This is <a href="0017-the-two-channels.html">Lesson 17</a> again, wearing a different hat: accumulation is a policy for <em>expected</em> errors. A crash reports "this program is broken", and that belongs on the defect channel. If you genuinely need to fold a defect back into typed space, do it deliberately with <a href="0022-sandboxing-and-cause.html"><code>sandbox</code></a> at a supervision boundary — never by hoping the validation array will absorb it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · positions</span>Ten password rules are checked with <code>validate</code>. Three fail. Your handler receives <code>NonEmptyArray&lt;RuleError&gt;</code>, and <code>RuleError</code> has only a <code>message</code>. What have you lost?</summary>
+<div class="answer">
+<p>Which rules failed. The array is compacted in input order, so <code>issues[0]</code> is the first <em>failure</em>, not rule 0 — index arithmetic against the input is meaningless.</p>
+<p>The fix is a data-model fix, not an operator fix: give the error an identity.</p>
+<pre><code class="language-typescript">class RuleError extends Schema.TaggedError&lt;RuleError&gt;()("RuleError", {
+  rule: Schema.Literals(["minLength", "digit", "symbol"]),
+  message: Schema.String
+}) {}</code></pre>
+<p>Now <code>issues.map((issue) =&gt; issue.rule)</code> is exactly the list you wanted, and a UI can highlight the right rows. Whenever you accumulate, ask immediately: <em>can the receiver still tell which input each error came from?</em></p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>Effect.validate</code> reports its failures as…</p>
+  <button class="opt">only the first typed error found</button>
+  <button class="opt">one array of every typed error</button>
+  <button class="opt">a merged union of error types</button>
+  <button class="opt">a cause holding every failure reason</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">2. A stage built with <code>Effect.partition</code> never fails with…</p>
+  <button class="opt">a typed error from any element</button>
+  <button class="opt">a defect thrown inside an element</button>
+  <button class="opt">an interruption from the outer fiber</button>
+  <button class="opt">a finalizer failing after the work</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">3. <code>validate</code> and <code>partition</code> both…</p>
+  <button class="opt">stop at the first error encountered</button>
+  <button class="opt">discard successful values in every case</button>
+  <button class="opt">return a non-empty array of failures</button>
+  <button class="opt">run every element before reporting results</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. A <code>die</code> inside one element of <code>Effect.validate</code>…</p>
+  <button class="opt">becomes another element of the array</button>
+  <button class="opt">short-circuits and interrupts all its siblings</button>
+  <button class="opt">is converted into a typed failure</button>
+  <button class="opt">is retried once before being reported</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">5. <code>Effect.validate(..., { discard: true })</code> is for when…</p>
+  <button class="opt">only the presence of errors matters</button>
+  <button class="opt">successful values must be collected too</button>
+  <button class="opt">every element should run in parallel</button>
+  <button class="opt">errors should stop after the first</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>9. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">Error Accumulation</a> in the v4 Error Management guide — it is short and covers exactly <code>Effect.validate</code> and <code>Effect.partition</code> with their options. For the surrounding theory, <a href="https://effect.website/docs/v4/error-management/parallel-and-sequential-errors.md">Parallel and Sequential Errors</a> explains why multiple failures are usually better modelled as data than as several <code>Cause</code> reasons. Mirror for offline reading: <code>_scratchpad/error-docs/error-accumulation.md</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> (the <em>Timeout · retry · accumulation</em> table is this lesson's cheat sheet). Next up: <strong>boundaries &amp; reporting</strong> — where errors get translated, logged, and handed to the outside world. Back to <a href="0018-failures-as-values.html">Lesson 18</a> if "the array is data" still feels abstract.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "should <code>validate</code> live in the service or in the HTTP handler?" is a great next question.</div>
+
+<footer>Lesson 25 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

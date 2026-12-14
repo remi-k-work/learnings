@@ -117,7 +117,42 @@ export const program = Effect.gen(function* () {
 </ul>
 <div class="callout"><strong>Stability note:</strong> <code>LayerMap</code> is marked <code>@stability unstable</code> in effect@4.2.1 — its surface may change between releases, unlike <code>Layer</code> itself. Use it when you need keyed resource families, but expect some API churn.</div>
 
-<h2>7. Check yourself</h2>
+<h2>7. Drills — predict first, then reveal</h2>
+<p>Four behaviours of a keyed map. Predict the count and the timing.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · what does <code>lookup</code> return?</span>In <code>LayerMap.Service</code>, <code>lookup: (tenantId: string) =&gt; DatabasePool.layer(tenantId)</code>. What type does <code>lookup</code> return — a service, an effect, or a layer?</summary>
+<div class="answer">
+<p>A <code>Layer</code> — specifically <code>Layer.Layer&lt;I, EL, RL&gt;</code> (<code>LayerMap.ts:179</code>). That is the hook: the map calls <code>lookup(key)</code> lazily, builds the returned layer, and caches the resulting context per key.</p>
+<p>The guess "a service" is natural, because most factories you have met return the thing itself. But returning a layer is what lets the map do the building <em>and</em> manage the entry's lifetime — scoped acquisition, caching, and release on TTL all belong to the map. If <code>lookup</code> returned an already-built service, there would be no construction for the map to control and <code>idleTimeToLive</code> would have nothing to release.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · two calls to <code>get</code></span><code>PoolMap.get("acme")</code> is used in two different requests. How many tenant pools are built?</summary>
+<div class="answer">
+<p>One. The first <code>get("acme")</code> runs <code>lookup("acme")</code> and caches the built context; every later <code>get("acme")</code> reuses it until <code>idleTimeToLive</code> expires it or <code>invalidate("acme")</code> marks it for rebuild.</p>
+<p>This is <a href="0003-layer-memoization.html">Lesson 3</a> generalised: a <code>LayerMap</code> is a dictionary of memoized layers, one entry per key. The key insight is that the cache is <em>per key</em>, not per map — <code>get("acme")</code> and <code>get("globex")</code> are independent entries with independent lifetimes, exactly what "one pool per tenant" needs. Assuming each request rebuilds (defeating the point) and assuming all keys share one pool (defeating isolation) are the two opposite errors.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the key the compiler rejects</span>A <code>LayerMap</code> is defined with <code>layers: { acme: …, globex: … }</code>. You call <code>PoolMap.get("initech")</code>. What happens?</summary>
+<div class="answer">
+<p>A compile error. With the <code>layers</code> form the key type is exactly <code>keyof layers</code> — <code>"acme" | "globex"</code> — so an unknown key is a type error, caught before it can run.</p>
+<p>This is the one thing the closed-set form buys that the open <code>lookup</code> form cannot: the compiler checks the key. With <code>lookup</code>, <code>get("initech")</code> compiles and builds a new <code>initech</code> pool on demand — right when keys come from requests, wrong when the set is fixed and a typo should be caught. Choosing <code>layers</code> for a known set is not just brevity; it is a completeness guarantee you cannot get from <code>lookup</code>.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · what <code>invalidate</code> does — and when</span><code>PoolMap.invalidate("acme")</code> — does it close the existing pool immediately, and does the next <code>get("acme")</code> reuse it or rebuild?</summary>
+<div class="answer">
+<p>It removes the key from the map: if nothing is currently using the entry, its finalizer runs right away, and the next <code>get("acme")</code> performs a fresh <code>lookup</code>. A pool still in use is released only once the last user lets go — an in-flight request is not yanked out from under.</p>
+<p>The precise wording decides how you use it: <code>invalidate</code> means "the <em>next</em> caller should get a fresh connection" — after a credential rotation, say — not "destroy this now, whoever is using it". It is also not the same lever as <code>idleTimeToLive</code>: TTL is automatic release of an unused entry, <code>invalidate</code> is a deliberate rebuild of a key you are about to use again. Both end in finalizers running, per <a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a>.</p>
+</div>
+</details>
+
+<h2>8. Check yourself</h2>
 
 <div class="quiz" data-answer="0">
   <p class="q">1. <code>LayerMap.Service</code>'s <code>lookup</code> option returns…</p>
@@ -155,7 +190,7 @@ export const program = Effect.gen(function* () {
   <div class="feedback"></div>
 </div>
 
-<h2>8. Primary source</h2>
+<h2>9. Primary source</h2>
 <p>Read the library's own example, <a href="https://github.com/Effect-TS/effect/blob/main/ai-docs/src/01_effect/05_resources/30_layer-map.ts"><code>30_layer-map.ts</code></a> (linked from <code>node_modules/effect/AGENTS.md</code>) — the <code>DatabasePool</code> / <code>PoolMap</code> above is its shape. The module reference (types, options, helpers) is <a href="https://effect.website/docs/v4/requirements-management/layers.md">Layers (v4)</a> plus the <code>LayerMap</code> module docs. Signatures verified against <code>LayerMap.d.ts</code> at effect@4.2.1 (<code>Service</code>, <code>get</code>, <code>invalidate</code>, <code>contextEffectOption</code>).</p>
 
 <div class="callout">Missed a quiz question? Tell me the number and your pick and I'll trace it. Next: <a href="0014-managed-runtime.html">wiring a layer-built app into non-Effect code with <code>ManagedRuntime</code></a> — where all of this meets an HTTP framework.</div>

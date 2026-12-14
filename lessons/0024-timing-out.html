@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 24 — Timing Out · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 24 · Error Management</p>
+<h1>Timing out</h1>
+<p class="muted">Goal: put a time budget on work that might never finish — and know exactly what the runtime does when the budget runs out.</p>
+
+<p><a href="0023-retrying.html">Lesson 23</a> retried failures. This lesson handles the failure that never arrives: the call that just… hangs. A timeout looks like "measure how long this took, fail if it's too long" — but that is impossible to implement, because you cannot ask an effect how long it takes without waiting for it to finish. So Effect does something else entirely: it starts a <strong>race</strong>. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+
+<h2>1. A timeout is a race, not a check</h2>
+<div class="diagram">                two contenders start together
+
+  source   ──────── work ────────► done        source wins → the value
+  timer    ──────── duration ────┤
+                                  └─ fires    timer wins  → the source is
+                                                INTERRUPTED, then the
+                                                timeout outcome is produced</div>
+<p>Both start at once. Whichever finishes first decides what the whole expression produces. If the source wins, the timer is the one that gets cancelled. If the timer wins, the source is <strong>interrupted</strong> — actively cancelled, with its finalizers run and awaited — and only then is the timeout outcome produced. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<p>Hold on to that word, because <a href="0017-the-two-channels.html">Lesson 17</a> taught you interruption lives in the runtime <code>Cause</code>, <em>not</em> in <code>E</code>. So how can a timeout show up as a typed error you catch?</p>
+
+<h2>2. Interrupted, but reported as a typed error</h2>
+<p>Because the interruption was <em>ours</em>. An interrupt coming from a caller means "someone else no longer wants this result" — that must never be converted into a typed error, or you would treat cancellation as a bug to recover from. A timeout is different: <em>we</em> decided the budget, so the fact that it ran out is a normal, expected fact about our program. Effect reports it as <code>Cause.TimeoutError</code>. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<div class="callout"><strong>In one line.</strong> A timeout races the source against a timer, interrupts whichever contender loses, and converts <em>its own</em> interrupt into <code>Cause.TimeoutError</code>. That is why the timeout is typed while a caller's cancellation still is not.</div>
+<table>
+<tr><th>Operator</th><th>Result type</th><th>Effect on <code>E</code></th></tr>
+<tr><td><code>Effect.timeout(duration)</code></td><td><code>Effect&lt;A, E | Cause.TimeoutError, R&gt;</code></td><td>adds one typed error</td></tr>
+<tr><td><code>Effect.timeoutOption(duration)</code></td><td><code>Effect&lt;Option&lt;A&gt;, E, R&gt;</code></td><td>unchanged — no new error</td></tr>
+<tr><td><code>Effect.timeoutOrElse({ duration, orElse })</code></td><td><code>Effect&lt;A | A2, E | E2, R | R2&gt;</code></td><td>only what <code>orElse</code> can fail with</td></tr>
+</table>
+<p><code>Cause.TimeoutError</code> is an ordinary tagged error — <code>_tag</code> is <code>"TimeoutError"</code> — so every tool from <a href="0019-selective-recovery.html">Lesson 19</a> works on it unchanged, and <code>Cause.isTimeoutError</code> is available as a guard. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class RequestTimeout extends Schema.TaggedError&lt;RequestTimeout&gt;()("RequestTimeout", {
+  endpoint: Schema.String
+}) {}
+
+const fetchUser = Effect.fn("fetchUser")(function*(endpoint: string) {
+  yield* Effect.sleep("5 seconds") // pretend the network hangs
+  return { id: 1, endpoint }
+})
+
+const program = fetchUser("/users/1").pipe(
+  // Effect&lt;{ id: number; endpoint: string }, Cause.TimeoutError&gt;
+  Effect.timeout("1 second"),
+  // translate the runtime's timeout into a domain error
+  Effect.catchTag("TimeoutError", () =&gt;
+    Effect.fail(new RequestTimeout({ endpoint: "/users/1" }))
+  )
+)</code></pre>
+<p>The final type is <code>Effect&lt;{ id: number; … }, RequestTimeout&gt;</code> — the timeout is now a plain domain failure and the caller never learns the word "TimeoutError". That translation is the whole point: the runtime's vocabulary should not leak into your API. <a href="0021-transforming-and-observing-errors.html">Lesson 21</a> called this a <em>transformation</em>.</p>
+
+<h2>3. What each outcome produces</h2>
+<p>There are exactly three outcomes, and they behave identically across the three operators except in the timeout row. This table is the lesson; everything else is detail. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<table>
+<tr><th>Finished first</th><th><code>timeout</code></th><th><code>timeoutOption</code></th><th><code>timeoutOrElse</code></th></tr>
+<tr><td>the source succeeds</td><td>the value</td><td><code>Option.some(value)</code></td><td>the value</td></tr>
+<tr><td>the source fails</td><td>that same error</td><td>that same error</td><td>that same error</td></tr>
+<tr><td>the timer fires</td><td>fails <code>Cause.TimeoutError</code></td><td><code>Option.none()</code></td><td>runs <code>orElse()</code></td></tr>
+</table>
+<div class="callout"><strong>A timeout never masks a real failure.</strong> If the source fails <em>before</em> the deadline, you get that original error — not a <code>TimeoutError</code>. A timeout only speaks up when the source said nothing at all. This is why you can safely wrap an effect that already has a rich error type: the timeout adds one case, it does not replace the others.</div>
+
+<h2>4. Choosing the shape of "too slow"</h2>
+<p><strong>Absence.</strong> When a timeout genuinely means "there is nothing here", use <code>timeoutOption</code>. It keeps <code>E</code> exactly as it was, which is the tell that a timeout is not being treated as a failure. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Option } from "effect"
+
+declare const cacheGet: (key: string) =&gt; Effect.Effect&lt;string&gt;
+
+const label = Effect.gen(function*() {
+  const hit = yield* cacheGet("user:1").pipe(Effect.timeoutOption("50 millis"))
+  return Option.match(hit, {
+    onNone: () =&gt; "miss",              // timed out — treat it as absent
+    onSome: (value) =&gt; `hit: ${value}`
+  })
+})</code></pre>
+<p>Use it only when absence is truly a valid answer. If a slow cache is a problem worth reporting, swallowing it into <code>Option.none()</code> is how outages become invisible.</p>
+<p><strong>Fallback.</strong> When a timeout should degrade gracefully — stale cache, a cheaper source, a default — use <code>timeoutOrElse</code>. The fallback is a <em>lazy</em> function, so it is only built when actually needed, and it may contribute its own success, error, and requirement types. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+declare const fetchReport: () =&gt; Effect.Effect&lt;Report&gt;
+declare const loadCachedReport: () =&gt; Report
+
+const report = Effect.gen(function*() {
+  const result = yield* fetchReport().pipe(
+    Effect.timeoutOrElse({
+      duration: "1 second",
+      orElse: () =&gt; Effect.succeed(loadCachedReport())
+    })
+  )
+  return result // Report, never fails
+})</code></pre>
+<p>Return <code>Effect.fail</code> from <code>orElse</code> instead and the timeout becomes a first-class domain error without a separate <code>catchTag</code> step — often the cleanest way to write it. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+
+<h2>5. The duration is a request, not a deadline</h2>
+<p>This is where timeouts surprise people. The duration says <em>when to ask the source to stop</em>, not <em>when you will get control back</em>. The returned effect waits for the source fiber to finish, finalizers included. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<div class="diagram">source is doing…                    what the caller sees
+──────────────────────────────      ──────────────────────────────
+normal interruptible work           returns right at the duration
+an uninterruptible region           waits until that region ends
+JS work that ignores cancellation   may keep running after you return
+a forkDetach'd fiber                not awaited at all</div>
+<p>If the source enters its own <a href="https://effect.website/docs/v4/error-management/timing-out.md">uninterruptible</a> region, the interruption is <em>deferred</em> until it becomes interruptible again; the eventual source result is discarded and the timeout still wins. And waiting for fiber cleanup does not mean external work stopped — a plain <code>Promise</code> keeps going unless the operation honors cancellation. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<div class="callout"><strong>Two practical consequences.</strong> First: keep uninterruptible sections tiny — a big one silently blows through every budget you set around it. Second: do not reach for <code>forkDetach</code> to make a timeout return early. Detached work keeps consuming resources after the caller has moved on; if work is genuinely meant to outlive the caller, model that lifecycle explicitly instead of sneaking it past a timeout.</div>
+
+<h2>6. Timeouts and retries compose — the order decides what you budget</h2>
+<p><code>Cause.TimeoutError</code> is a typed error, so <a href="0023-retrying.html"><code>Effect.retry</code></a> will happily retry it — which means the nesting order silently picks the meaning of your duration. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<div class="diagram">Effect.retry(Effect.timeout(task, "1 second"), policy)
+                    └────── one budget ───────┘   fresh 1s for EACH attempt
+
+Effect.timeout(Effect.retry(task, policy), "1 second")
+              └────────── all attempts ─────────┘   one 1s for EVERYTHING</div>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+declare const task: Effect.Effect&lt;string, RequestError&gt;
+
+// Per-attempt budget: up to 4 suspended attempts, each with 1s.
+const perAttempt = task.pipe(
+  Effect.timeout("1 second"),
+  Effect.retry({ times: 3 })
+)
+
+// Total budget: the whole retry loop must finish inside 1s.
+const overall = task.pipe(
+  Effect.retry({ times: 3 }),
+  Effect.timeout("1 second")
+)
+
+// And if timeouts should fail fast rather than burn retries:
+const noTimeoutRetries = task.pipe(
+  Effect.timeout("1 second"),
+  Effect.retry({ times: 3, while: (error) =&gt; error._tag !== "TimeoutError" })
+)</code></pre>
+<p>Each attempt gets a fresh timer under the first shape, because the timeout is re-executed along with the source. That is usually what you want for network calls — per-request budgets, retried — and the second shape is for a single overall SLA.</p>
+
+<h2>7. Timeouts are testable without waiting</h2>
+<p>The timer uses the <code>Clock</code> from the context, which is why a five-second timeout does not add five seconds to your test suite. Swap in the test clock and advance it yourself. <a href="https://effect.website/docs/v4/error-management/timing-out.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+import { TestClock } from "effect/testing"
+
+const scenario = Effect.gen(function*() {
+  // ... fork the timed effect, then:
+  yield* TestClock.adjust("1 second") // the pending timeout fires instantly
+})</code></pre>
+<p>This is the same trick <a href="0023-retrying.html">Lesson 23</a>'s backoff schedules rely on: anything that waits is waiting on the context clock, not on real time.</p>
+
+<h2>8. Picking the tool</h2>
+<table>
+<tr><th>You want…</th><th>Use</th></tr>
+<tr><td>A timeout the caller can catch and handle</td><td><code>Effect.timeout(duration)</code></td></tr>
+<tr><td>A timeout translated to a domain error</td><td><code>timeoutOrElse({ duration, orElse: () =&gt; Effect.fail(…) })</code></td></tr>
+<tr><td>"Nothing came back" as a legitimate answer</td><td><code>Effect.timeoutOption(duration)</code></td></tr>
+<tr><td>Stale/cached data when too slow</td><td><code>timeoutOrElse({ duration, orElse: () =&gt; Effect.succeed(…) })</code></td></tr>
+<tr><td>Per-try budget with retries</td><td><code>retry(timeout(task, d), policy)</code></td></tr>
+<tr><td>One budget for the whole retry loop</td><td><code>timeout(retry(task, policy), d)</code></td></tr>
+<tr><td>Bound total time, not an individual call</td><td><code>timeoutOrElse</code> around the whole workflow</td></tr>
+</table>
+<p>The last row is the strategic one: put budgets at the boundary of a user-facing operation, then let the interior use per-call budgets. Two <code>timeout</code>s nested with the same duration is a smell — one of them is redundant, and you should be able to say which.</p>
+
+<h2>9. Drills — predict first, then reveal</h2>
+<p>Five short situations. Commit to an answer in your head before you tap — the effort of predicting is what makes it stick.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · choosing an operator</span>A profile page reads a display name from a cache with a 50 ms budget. If the cache is cold the page still renders, just showing the account id instead.</summary>
+<div class="answer">
+<p><code>timeoutOption("50 millis")</code>. Absence is a legitimate answer here, so you want <code>E</code> left untouched and <code>Option.match</code> to pick the fallback:</p>
+<pre><code class="language-typescript">const name = yield* cacheGet(userId).pipe(Effect.timeoutOption("50 millis"))
+return Option.match(name, {
+  onNone: () =&gt; userId,        // cold cache: not an error, just a miss
+  onSome: (value) =&gt; value
+})</code></pre>
+<p>The tell: if you were about to write <code>catchTag("TimeoutError", () =&gt; Effect.succeed(fallback))</code>, you had just created a timeout in order to recover from it. Picking the operator <em>is</em> the decision "is slowness a failure?" — make it once, in the type, instead of twice in the body.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · side effects</span>A <code>charge</code> call runs inside <code>Effect.timeout("3 seconds")</code>. The timeout fires and the caller receives <code>TimeoutError</code>. What do you now know about the payment?</summary>
+<div class="answer">
+<p>Almost nothing. The timeout interrupted <em>your fiber</em>, not the outside world. The HTTP request can still be in flight, the provider can still capture the charge, and the confirmation is simply lost. The docs say it plainly: waiting for fiber cleanup does not ensure external work stops — a <code>Promise</code> keeps running unless the operation honors cancellation.</p>
+<p>So a timeout is <strong>not a rollback and not proof that nothing happened</strong>. For non-idempotent side effects you need an idempotency key on the request, a durable record of the attempt, and a reconciliation path. Otherwise the <a href="0023-retrying.html">retry</a> you add tomorrow can charge the customer twice — and the second charge is not a theory, it is an invoice.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · precedence</span><code>Effect.timeout(task, "1 second")</code>, and <code>task</code> fails with <code>DbDown</code> at 900 ms. What does the caller see — and what happens to the timer?</summary>
+<div class="answer">
+<p>The caller sees <code>DbDown</code>, untouched: <code>TimeoutError</code> never appears. And at 900 ms the timer is the loser, so it is interrupted — it never fires.</p>
+<div class="diagram">t = 0      source starts ──────────────── timer starts
+t = 900    source fails → DbDown escapes
+           └─ timer is interrupted, never fires
+t = 1000   nothing happens</div>
+<p>A timeout only speaks up when the source said nothing at all. That is exactly why wrapping an effect with a rich <code>E</code> is safe: you add one case, you do not flatten the others.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · uninterruptible regions</span>A handler has a one-second budget. Somewhere inside, a cleanup step runs <code>Effect.uninterruptible(Effect.sleep("30 seconds"))</code>. When does the caller get control back, and with what?</summary>
+<div class="answer">
+<p>Roughly 31 seconds later, with <code>TimeoutError</code>. The duration only <em>requests</em> interruption; an uninterruptible region defers it until it becomes interruptible again, and the returned effect waits for the source fiber's finalizers before producing the timeout outcome.</p>
+<p>The fix is not a bigger timeout — it is a smaller uninterruptible region. Keep those to a few instructions of state mutation, never a sleep and never I/O. If the work genuinely must outlive the caller, model that lifecycle explicitly with a supervised or detached fiber; do not let a timeout pretend it was cancelled.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · arithmetic</span><code>Effect.retry(Effect.timeout(task, "2 seconds"), { times: 5 })</code>, where <code>task</code> hangs every single time. Ignoring backoff delays, how long until the caller gets <code>TimeoutError</code>?</summary>
+<div class="answer">
+<p>Twelve seconds: six attempts — one initial plus five retries, the <a href="0023-retrying.html">off-by-one from Lesson 23</a> — at two seconds each. If you meant "two seconds total", move the timeout outside instead:</p>
+<pre><code class="language-typescript">Effect.timeout(Effect.retry(task, { times: 5 }), "2 seconds")</code></pre>
+<p>Whenever you see <code>retry(timeout(...))</code>, read it out loud as "budget times attempts" and check that the product is what you promised your users.</p>
+</div>
+</details>
+
+<h2>10. Check yourself</h2>
+
+<div class="quiz" data-answer="0">
+  <p class="q">1. When the timer wins the race, the source effect is…</p>
+  <button class="opt">interrupted before the timeout outcome</button>
+  <button class="opt">failed with a typed defect</button>
+  <button class="opt">retried once by the runtime</button>
+  <button class="opt">left running in the background</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. <code>Effect.timeoutOption(d)</code> produces what type?</p>
+  <button class="opt">an Option with the same error channel</button>
+  <button class="opt">an Effect that never fails at all</button>
+  <button class="opt">an Either holding a value or timeout</button>
+  <button class="opt">a Cause wrapping the whole source failure</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">3. A source failure that arrives before the deadline is…</p>
+  <button class="opt">replaced by a typed TimeoutError</button>
+  <button class="opt">converted into a plain interruption</button>
+  <button class="opt">preserved exactly as it was</button>
+  <button class="opt">discarded without any possible recovery</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">4. Inside an uninterruptible region, the timeout…</p>
+  <button class="opt">fires at the requested moment</button>
+  <button class="opt">defers until the region finishes</button>
+  <button class="opt">fails the whole region immediately</button>
+  <button class="opt">ignores the configured duration completely</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">5. <code>Effect.retry(Effect.timeout(task, "1 second"), policy)</code> gives each attempt…</p>
+  <button class="opt">one shared budget across all attempts</button>
+  <button class="opt">no time budget inside the retry</button>
+  <button class="opt">budget only for the final attempt</button>
+  <button class="opt">a fresh time budget every attempt</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>11. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/timing-out.md">Timing Out</a> in the v4 Error Management guide — it covers <code>Effect.timeout</code>, <code>timeoutOption</code>, <code>timeoutOrElse</code>, producing custom errors from the fallback, and the interruption/uninterruptible section. Mirror for offline reading: <code>_scratchpad/error-docs/timing-out.md</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> (its <em>Timeout · retry · accumulation</em> section is this lesson's cheat sheet). Next up: <strong>accumulating failures</strong> — reporting several problems at once with <code>Effect.validate</code> and <code>Effect.partition</code>, instead of stopping at the first one. Back to <a href="0023-retrying.html">Lesson 23</a> if the retry/timeout nesting still feels fuzzy.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when should the timeout live inside a service instead of at the call site?" is a great next question.</div>
+
+<footer>Lesson 24 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

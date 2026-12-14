@@ -83,7 +83,34 @@ const runnable = program.pipe(
 )</code></pre>
 <div class="callout"><strong>Rule of thumb:</strong> Seam A tests the real construction logic with fake infrastructure; Seam B tests the consumer against a stub. Prefer A when construction is where bugs live; B for pure consumer tests.</div>
 
-<h2>5. Check yourself</h2>
+<h2>5. Drills — predict first, then reveal</h2>
+<p>Three readings of the two statics and what the layer type hides.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · which static shed the requirement?</span><code>Cache.layer</code> is <code>Layer&lt;Cache&gt;</code>; <code>Cache.layerWithoutDependencies</code> is <code>Layer&lt;Cache, never, FileSystem&gt;</code>. Same <code>make</code> — where did <code>FileSystem</code> go in the first one?</summary>
+<div class="answer">
+<p>It was <em>satisfied</em>, not hidden. <code>layer</code> is <code>Layer.effect(this, this.make).pipe(Layer.provide(NodeFileSystem.layer))</code> — the production dependency was wired in, so the requirement is genuinely met and no longer appears.</p>
+<p>The tempting misread is "both need <code>FileSystem</code>, but <code>layer</code> just doesn't show it" — a leak by another name. If that were true, providing <code>layer</code> would not compile. The distinction matters for testing: providing <code>layer</code> gives you the real filesystem; providing <code>layerWithoutDependencies</code> plus a <code>layerNoop</code> gives you the real <code>Cache</code> logic over fake I/O.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · where the requirement is born</span>The <code>make</code> effect yields <code>FileSystem.FileSystem</code>. If you moved that <code>yield*</code> out of <code>make</code> and into <code>lookup</code>, what changes?</summary>
+<div class="answer">
+<p>The requirement moves from the <em>layer</em> to the <em>method</em>: <code>lookup</code> would become <code>Effect&lt;string, E, FileSystem&gt;</code>, and every caller — including tests — would have to supply <code>FileSystem</code>. The layer's <code>In</code> shrinks to <code>never</code>, but the cost is the boundary <a href="0001-reading-the-layer-type.html">Lesson 1</a> exists to protect.</p>
+<p>Anything you <code>yield*</code> inside <code>make</code> becomes the layer's requirement — satisfiable once and substitutable via <code>layerWithoutDependencies</code>. Anything a method yields becomes a requirement on every call site. "Dependencies belong in the constructor" is literally a statement about which effect you put the <code>yield*</code> in.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the Scope that never appears</span><code>make</code> uses <code>Effect.acquireRelease</code> to open a connection. You expect the layer to need a <code>Scope</code>. Does <code>Layer.effect(this, this.make)</code> show <code>Scope</code> in its type?</summary>
+<div class="answer">
+<p>No. <code>Layer.effect</code>'s signature is <code>Effect&lt;S, E, R&gt; → Layer&lt;I, E, Exclude&lt;R, Scope.Scope&gt;&gt;</code>: the <code>Scope</code> requirement is absorbed, not surfaced (<code>Layer.ts:1446</code>). The layer owns its own scope, and whoever builds the layer — the <code>Effect.provide</code>, the <code>Effect.scoped</code>, the runtime — closes it.</p>
+<p>Two wrong guesses are both reasonable-looking. One is "so <code>Scope</code> must be provided like any other dependency" — you would go hunting for a scope layer and find none needed. The other is "so the acquisition leaks because nothing closes it" — no; the finalizer is registered on the layer's scope and runs when that scope closes. The requirement is absent precisely because the layer took responsibility for it, which is <a href="0010-service-lifecycle-scopes-and-launch.html">Lesson 10</a>'s subject.</p>
+</div>
+</details>
+
+<h2>6. Check yourself</h2>
 
 <div class="quiz" data-answer="1">
   <p class="q">1. In the official v4 pattern, service construction logic lives in…</p>
@@ -121,7 +148,7 @@ const runnable = program.pipe(
   <div class="feedback"></div>
 </div>
 
-<h2>6. Primary source</h2>
+<h2>7. Primary source</h2>
 <p><a href="https://effect.website/docs/v4/requirements-management/layers.md#defining-services-with-contextservice">Managing Layers — "Defining Services with Context.Service"</a>. The Cache example above is lifted from it; read the injected-test-dependencies and mocking examples there in full.</p>
 
 <div class="callout">Questions? Try asking: "when should I pick layerWithoutDependencies over plain Layer.effect?" or "how do I name these layers in a real app?" Natural next step: a capstone that wires a small multi-service app end-to-end, or a deep dive into <code>Context.Reference</code> and the default services (Clock, Random, ConfigProvider…) you can override in tests.</div>

@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 21 — Transforming &amp; Observing Errors · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 21 · Error Management</p>
+<h1>Transforming &amp; observing errors</h1>
+<p class="muted">Goal: reshape or inspect a failure <em>without</em> turning it into a success — translate errors at a boundary, watch them as they pass, and manufacture one when a value breaks a rule.</p>
+
+<p><a href="0019-selective-recovery.html">Lesson 19</a> and <a href="0020-nested-reasons.html">20</a> were all about <em>recovery</em>: producing a success instead of a failure, which is why the error channel shrank each time. But plenty of failures you never recover from. Sometimes you only need to <strong>rename</strong> an error at a boundary, or <strong>watch</strong> it go by, or <strong>create</strong> one because a value failed a check. Four families of operators do exactly that — and not one of them turns a failure into a success. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+
+<h2>1. Recovery changes <em>whether</em>; transformation changes <em>what</em></h2>
+<p>Read the two verbs carefully. A <em>catch</em> replaces a failure with a success — the effect no longer fails, so the error leaves the type. A <em>transformation</em> leaves the effect failing exactly as before; it only changes the shape of the failure, or lets you look at it. That single distinction is the whole lesson. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<div class="diagram">Recovery (Lessons 19-20)        Transformation (this lesson)
+───────────────────────         ───────────────────────────
+Effect&lt;A, Net | Val&gt;            Effect&lt;A, Net | Val&gt;
+  │ catchTag("Net", state)        │ mapError(translate)
+  ▼                              ▼
+Effect&lt;A, Val&gt;                  Effect&lt;A, ApiError&gt;
+E shrinks — success won         E reshaped — still fails
+
+tapError(f)      →  E unchanged; you observe the failure
+filterOrFail(f)  →  E grows; a success can become a failure</div>
+<p>So when someone asks "how do I handle this error?", the honest first answer is: <em>do you want to handle it, or merely describe it better?</em> This lesson is the second answer.</p>
+
+<h2>2. <code>mapError</code> — rename the whole error channel</h2>
+<p><code>Effect.mapError</code> applies one function to <strong>every</strong> typed error, swapping the error channel <code>E</code> for a new type <code>E2</code>. It leaves the success value and requirements untouched, and it is the canonical tool for translating an upstream error into your domain's vocabulary at the boundary that owns the abstraction. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class DatabaseError extends Schema.TaggedError&lt;DatabaseError&gt;()("DatabaseError", {
+  cause: Schema.Defect
+}) {}
+class ApiError extends Schema.TaggedError&lt;ApiError&gt;()("ApiError", {
+  status: Schema.Int
+}) {}
+
+declare const loadUser: Effect.Effect&lt;User, DatabaseError&gt;
+
+// Effect&lt;User, ApiError&gt; — callers never see the storage detail
+const endpoint = loadUser.pipe(
+  Effect.mapError(() =&gt; new ApiError({ status: 500 }))
+)</code></pre>
+<div class="callout"><strong>Two things <code>mapError</code> will not do.</strong> It is <em>total</em> over <code>E</code>: every typed error becomes the same <code>E2</code>, so translate selectively by branching on <code>error._tag</code> inside the function. And it never touches <strong>defects or interruptions</strong> — those pass straight through. A thrown exception is a bug, not a typed error, and <code>mapError</code> will not sanitize your bugs.</div>
+<p>The source is explicit that mapping "preserves defects, interrupts and reason order" and — unlike typed recovery — does <em>not</em> convert errors to defects. If you have several reasons in flight, each one is renamed in place, in order. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+
+<h2>3. <code>mapBoth</code> — both channels in one pass</h2>
+<p>When you need to reshape the success value <em>and</em> the error at the same place, <code>Effect.mapBoth</code> takes a single object with two handlers. Note the key names: <code>onFailure</code> and <code>onSuccess</code>. It changes <em>both</em> shapes while keeping the outcome — still a success, still a failure — exactly as it was. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+declare const raw: Effect.Effect&lt;string, string&gt;
+
+const decoded = raw.pipe(
+  Effect.mapBoth({
+    onFailure: (message) =&gt; new ParseError({ message }),
+    onSuccess: (value) =&gt; value.trim()
+  })
+)
+// Effect&lt;string, ParseError&gt;</code></pre>
+<p><code>mapErrorEager</code> and <code>mapBothEager</code> are identical in behavior but apply the mapping immediately when the effect is <em>already</em> resolved — a micro-optimization for hot paths, not a semantic difference. Reach for them only when a profiler says to. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+
+<h2>4. <code>tapError</code> / <code>tapErrorTag</code> — watch, don't handle</h2>
+<p>A <em>tap</em> runs an observation effect and then lets the original outcome continue unchanged. <code>Effect.tapError</code> observes every typed error on its way out — the natural home for logging and metrics that must not alter control flow. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">const logged = request.pipe(
+  Effect.tapError((error) =&gt;
+    Effect.logWarning(`request failed: ${error._tag}`)
+  )
+)
+// Effect&lt;string, NetworkError | ValidationError&gt; — E is exactly as before</code></pre>
+<p>Put <code>tapErrorTag</code> side by side with <a href="0019-selective-recovery.html"><code>catchTag</code></a> and the lesson lands. <code>catchTag("NetworkError", h)</code> <em>removes</em> <code>NetworkError</code> from <code>E</code>. <code>tapErrorTag("NetworkError", h)</code> observes it and leaves <code>E</code> <strong>completely untouched</strong> — still failing, still the same type. It also accepts a non-empty array of tags, like <code>catchTag</code>. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+const counted = request.pipe(
+  Effect.tapErrorTag("NetworkError", (error) =&gt;
+    Effect.sync(() =&gt; metrics.increment("network_failures", error.status))
+  )
+)
+// Effect&lt;string, NetworkError | ValidationError&gt; — nothing was handled</code></pre>
+<div class="callout"><strong>The tap gotcha.</strong> A tap preserves the <em>original</em> outcome — but if the tap effect <em>itself</em> fails, that new failure is added to the channel too. <code>tapError</code> returns <code>Effect&lt;A, E | E2, R&gt;</code>: an observation that can fail widens your error type. Keep taps to effects that cannot fail (logging, metrics, <code>Effect.sync</code>). <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></div>
+
+<h2>5. <code>tapCause</code> / <code>tapDefect</code> — observe deeper</h2>
+<p>Two siblings look past the typed channel entirely. <code>Effect.tapDefect</code> runs only for <strong>defects</strong> — the bugs the type never mentioned. <code>Effect.tapCause</code> runs on the whole runtime <a href="0018-failures-as-values.html"><code>Cause</code></a>, so it can observe typed failures, defects, and interruptions together. Both are pure observation: the original outcome is preserved. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+// runs only on defects, not on ordinary typed failures
+const watched = task.pipe(
+  Effect.tapDefect((defect) =&gt; Effect.logError(`unexpected: ${defect}`))
+)</code></pre>
+<p>These are the first operators in the series that see <em>defects</em>, which is why they belong next to <strong>sandboxing and <code>Cause</code></strong> — that is <strong>Lesson 22</strong>. For now, hold the one-line truth: they observe, they never recover. One caveat from the source — a <code>tapCause</code> observer is <em>skipped</em> when the running fiber is interrupted in an interruptible region. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+
+<h2>6. <code>filterOrFail</code> / <code>filterOrElse</code> — manufacture a failure</h2>
+<p>Everything so far reshaped an error that already existed. <code>Effect.filterOrFail</code> does the inverse: it inspects a <em>success</em> value and, when a predicate fails, creates a typed failure. A success becomes a failure — the error channel <em>grows</em> by the error you named. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class ValidationError extends Schema.TaggedError&lt;ValidationError&gt;()("ValidationError", {
+  message: Schema.String
+}) {}
+
+const positive = Effect.succeed(-1).pipe(
+  Effect.filterOrFail(
+    (n) =&gt; n &gt;= 0,
+    (n) =&gt; new ValidationError({ message: `expected non-negative, got ${n}` })
+  )
+)
+// Effect&lt;number, ValidationError&gt;</code></pre>
+<p>Feed it a <strong>type guard</strong> and it also narrows the success type — the classic "unwrap an optional" move. Omit the failure function entirely and a failed predicate fails with <code>Cause.NoSuchElementError</code> instead. <code>Effect.filterOrElse</code> is the effectful sibling: instead of failing, it runs another effect when the predicate is false. <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">[docs]</a></p>
+<pre><code class="language-typescript">interface User { readonly name: string }
+declare const maybeUser: Effect.Effect&lt;User | null&gt;
+
+// the guard narrows User | null → User, so .name is safe
+const name = maybeUser.pipe(
+  Effect.filterOrFail(
+    (value): value is User =&gt; value !== null,
+    () =&gt; new ValidationError({ message: "no user" })
+  ),
+  Effect.map((user) =&gt; user.name)
+)</code></pre>
+
+<h2>7. Picking the tool</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th><th>Effect on <code>E</code></th></tr>
+<tr><td>Translate every typed error</td><td><code>mapError(f)</code></td><td>replaced by the new type</td></tr>
+<tr><td>Transform success and error together</td><td><code>mapBoth({ onFailure, onSuccess })</code></td><td>replaced by the new type</td></tr>
+<tr><td>Observe every typed error</td><td><code>tapError(f)</code></td><td>unchanged (plus any errors <code>f</code> can fail with)</td></tr>
+<tr><td>Observe one tag only</td><td><code>tapErrorTag(tag, f)</code></td><td>unchanged</td></tr>
+<tr><td>Observe defects, or the full cause</td><td><code>tapDefect(f)</code> / <code>tapCause(f)</code></td><td>unchanged</td></tr>
+<tr><td>Fail when a success breaks a rule</td><td><code>filterOrFail(pred, f)</code></td><td>grows by the named error</td></tr>
+<tr><td>Branch on a success without failing</td><td><code>filterOrElse(pred, f)</code></td><td>grows by <code>f</code>'s errors</td></tr>
+</table>
+<p>None of these rows says "recovered". If your goal is to stop failing, you want <a href="0019-selective-recovery.html">Lesson 19</a> or <a href="0020-nested-reasons.html">20</a>, not this page.</p>
+
+<h2>8. Drills — predict first, then reveal</h2>
+<p>Five situations. The point of each is a channel that moves in a direction you might not expect.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · does it still fail?</span><code>loadUser: Effect&lt;User, DatabaseError&gt;</code>, and you wrap it in <code>mapError(() =&gt; new ApiError({ status: 500 }))</code>. The result is <code>Effect&lt;User, ApiError&gt;</code>. When the database is down, what does the caller see?</summary>
+<div class="answer">
+<p>A failure — the same failure, renamed. Nothing about <em>whether</em> it failed changed; the effect still ends in the error channel, now carrying <code>ApiError</code> instead of <code>DatabaseError</code>.</p>
+<p>The temptation is to read the new type as an improvement and assume something was fixed. It is the opposite kind of move from <a href="0019-selective-recovery.html">Lesson 19</a>: recovery turns a failure into a success and shrinks <code>E</code>; transformation leaves the outcome alone and reshapes the value inside it. If a caller needs the effect to stop failing, <code>mapError</code> is not the tool, no matter how much better the new error type looks.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · the message that never gets translated</span>Your effect can fail with a <code>DatabaseError</code> — and it can also throw a <code>TypeError</code> from a bug in the mapping code. You wrap everything in <code>mapError(() =&gt; new ApiError({ status: 500 }))</code> before exposing the endpoint. Will the caller ever see a <code>TypeError</code>?</summary>
+<div class="answer">
+<p>Yes. <code>mapError</code> is total over <code>E</code> and blind to everything else: defects and interruptions pass straight through, untouched.</p>
+<p>This is why the operator is safe to trust as a boundary translator but useless as a boundary <em>sanitizer</em>. A thrown exception was never in <code>E</code>, so no function applied to <code>E</code> can reach it. If a client must never observe an internal error — a real requirement for a public API — you have to handle the other channel deliberately, and that means <code>sandbox</code>, which is <a href="0022-sandboxing-and-cause.html">Lesson 22</a>.</p>
+<p>Worth noting the source's contrast: typed mapping "preserves defects, interrupts and reason order" and does <em>not</em> convert errors to defects. Mapping is a rename, exactly, and nothing more.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the observation that changes your type</span>Two versions of the same line. <strong>A:</strong> <code>Effect.tapError((e) =&gt; Effect.logWarning(e._tag))</code>. <strong>B:</strong> <code>Effect.tapError((e) =&gt; auditStore.write(e))</code>, where <code>write</code> is <code>Effect&lt;void, AuditError&gt;</code>. What is <code>E</code> after each?</summary>
+<div class="answer">
+<p><strong>A:</strong> unchanged — <code>Effect.logWarning</code> cannot fail, so the signature collapses to <code>E</code>. <strong>B:</strong> <code>E | AuditError</code>.</p>
+<p>The rule: a tap preserves the original outcome, but its own failure is <em>added</em> to the channel. <code>tapError</code> returns <code>Effect&lt;A, E | E2, R&gt;</code> — the tap is a real effect with a real error type, and the compiler refuses to hide it.</p>
+<p>So "observation never changes anything" is true of the <em>outcome</em>, not of the <em>type</em>. Practically: keep taps to effects that cannot fail — logging, counters, <code>Effect.sync</code>. The moment an observation can fail, you have introduced a second way for your operation to break, and a failure in the audit log can now mask why the original request failed. At that point an explicit <code>catchTag</code> and a deliberate decision about what to do when logging fails is the honest shape.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the failure you didn't name</span><code>Effect.succeed(-1).pipe(Effect.filterOrFail((n) =&gt; n &gt;= 0))</code> — no failure function given. <code>E</code> was <code>never</code>. What is it now, and is that failure typed or a defect?</summary>
+<div class="answer">
+<p><code>Cause.NoSuchElementError</code>, and it is a <strong>typed</strong> error — it lands in <code>E</code> like any other, catchable with <code>Effect.catchNoSuchElement</code> (or <code>catchTag("NoSuchElementError", …)</code>).</p>
+<p>The name invites the wrong guess. It lives in the <code>Cause</code> module, which sounds like the defect/interrupt machinery, and a predicate failing feels like a programming error. But <code>NoSuchElementError</code> is a <code>YieldableError</code> with a <code>_tag</code> (<code>Cause.ts:1370</code>), so it is an ordinary expected failure — and <code>filterOrFail</code> grew the channel to say so.</p>
+<p>Two consequences. First, "I didn't write an error" is not "there is no error": omitting the second argument is a real design decision, and a generic <code>NoSuchElementError</code> carries nothing about <em>which</em> rule failed. Second, this is the same growth direction as the lesson's opening diagram — <code>filterOrFail</code> is the one operator here that <em>adds</em> to <code>E</code>, because it manufactures a failure from a success.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · recovery or translation?</span>Your handler receives <code>Effect&lt;Order, DatabaseError | TimeoutError&gt;</code> and must return a stable <code>ApiError</code> to the client, while logging which of the two happened. Two candidates: a single <code>mapError</code>, or <code>catchTag(["DatabaseError", "TimeoutError"], e =&gt; Effect.fail(new ApiError(...)))</code>. Which, and why does it matter?</summary>
+<div class="answer">
+<p>Both end at <code>ApiError</code>, and both are defensible — but they say different things. <code>mapError</code> says "this failure continues, renamed"; <code>catchTag</code> plus <code>Effect.fail</code> says "I handled this failure and produced a new one".</p>
+<p>Pick <code>mapError</code> when the translation is total and you are not claiming to have handled anything — the failure simply continues under your domain's name, and a branch on <code>error._tag</code> inside the function gives you the log line. Pick <code>catchTag</code> when the list of failures you can translate is <em>partial</em>: anything you don't name stays in <code>E</code>, and the compiler keeps holding the remainder for you — the Lesson 19 property that <code>mapError</code> deliberately gives up, since it renames <code>E</code> wholesale.</p>
+<p>The practical tell: is your new error type a <em>renaming</em> of the same set (total, one-to-one, nothing dropped) or a <em>reduction</em> of it (some cases handled, others still unhandled)? Renaming wants <code>mapError</code>; reduction wants a selective catch. Using <code>mapError</code> on a partial translation is the quiet mistake — it converts "I don't know what this is" into a confident-looking <code>ApiError</code>.</p>
+</div>
+</details>
+
+<h2>9. Check yourself</h2>
+
+<div class="quiz" data-answer="3">
+  <p class="q">1. <code>mapError</code> transforms the error channel while…</p>
+  <button class="opt">removing each error it transforms</button>
+  <button class="opt">turning errors into raw defects</button>
+  <button class="opt">recovering errors with fallback values</button>
+  <button class="opt">keeping defects and interruptions untouched</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">2. After <code>tapError</code> observes a failure, the effect…</p>
+  <button class="opt">succeeds because observation handled every failure</button>
+  <button class="opt">still fails with its original error</button>
+  <button class="opt">fails only if the observation failed</button>
+  <button class="opt">retries once before giving up finally</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>filterOrFail</code> acts on the success channel by…</p>
+  <button class="opt">failing when the predicate is false</button>
+  <button class="opt">succeeding when the predicate is false</button>
+  <button class="opt">retrying the value against the predicate</button>
+  <button class="opt">ignoring the predicate and passing through</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. The distinguishing trait of mapError, tapError and filterOrFail is…</p>
+  <button class="opt">that each replaces failures with successes</button>
+  <button class="opt">that each removes errors from channels</button>
+  <button class="opt">that none of them recover failures</button>
+  <button class="opt">that they always widen the channel</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>10. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">Error Channel Operations</a> — it covers <code>mapError</code>, <code>mapBoth</code>, <code>filterOrFail</code>/<code>filterOrElse</code>, and the four tap operators with runnable examples. Mirror for offline reading: <code>_scratchpad/error-docs/error-channel-operations.md</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>. Next up: <strong>sandboxing &amp; Cause</strong> — expose the full runtime failure (typed errors, defects, interruptions) as a value with <code>Effect.sandbox</code>, inspect it, and restore it with <code>Effect.catch(Effect.failCause)</code>. Back to <a href="0019-selective-recovery.html">Lesson 19</a> if "recovery shrinks <code>E</code>, transformation does not" still feels slippery.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when do I translate an error with <code>mapError</code> versus wrap it with <code>catchTag</code> and <code>Effect.fail</code>?" is a great next question.</div>
+
+<footer>Lesson 21 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

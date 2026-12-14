@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 23 — Retrying · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 23 · Error Management</p>
+<h1>Retrying</h1>
+<p class="muted">Goal: rerun an effect after a <em>transient</em> typed failure — deciding deliberately which failures deserve another attempt, how long to wait, and how many times.</p>
+
+<p>Every recovery tool so far acted on the failure <em>value</em>. Retrying acts on the failure <em>event</em>: instead of handling the error, you throw the work away and try again. That is only ever justified when the same call might genuinely succeed the next time — a network blip, a <code>503</code>, a dropped connection, a briefly locked row. Retrying a permanent failure is wasted time and extra load, and retrying a bug is just a slower crash. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+
+<h2>1. Retrying is for transient failures only</h2>
+<div class="diagram">                    retry makes sense?          retried by Effect.retry?
+                    ───────────────────          ───────────────────────
+typed, transient    yes  (503, timeout)          yes  — it lives in E
+typed, permanent    no   (401, 400, 404)         no   — recover it instead
+defect              no   (a bug)                 never
+interruption        no   (caller cancelled)      never</div>
+<p>Two rules fall straight out of the type. First, <code>Effect.retry</code> only reacts to failures in the <strong>typed</strong> channel <code>E</code> — so make sure the thing you want retried <em>is</em> a typed error. Second, defects and interruptions are never retried: a bug does not fix itself on the second try, and a cancelled fiber should stay cancelled. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+
+<h2>2. <code>Effect.retry</code> — the two-part anatomy</h2>
+<p>The source effect is always evaluated <strong>once</strong> before any policy applies. Only its <em>failure</em> feeds the policy; the policy then decides "again or give up". On success the value comes straight back. The policy can be a <code>Schedule</code>, a schedule <em>builder</em> function, or an options object <code>{ times, while, until, schedule }</code>. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class TemporaryError extends Schema.TaggedError&lt;TemporaryError&gt;()("TemporaryError", {
+  attempt: Schema.Int
+}) {}
+
+let attempts = 0
+const request = Effect.suspend(() =&gt; {
+  attempts++
+  return attempts &lt; 3
+    ? Effect.fail(new TemporaryError({ attempt: attempts }))
+    : Effect.succeed("ok")
+})
+
+// Effect&lt;string, TemporaryError&gt;
+const program = request.pipe(Effect.retry({ times: 5 }))
+
+Effect.runSync(program) // =&gt; "ok"
+attempts // =&gt; 3   (first try failed, one retry failed, third try succeeded)</code></pre>
+<p>Note the shape of the type: <code>Effect.retry</code> returns the <em>same</em> <code>E</code>. If the policy is exhausted while the effect is still failing, the <strong>last</strong> failure is propagated unchanged — retrying never invents a new error type. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+
+<h2>3. Count the retries, not the runs</h2>
+<p><code>times</code> — and <code>Schedule.recurs(n)</code> — count retries <em>after</em> the initial attempt, not total executions. This off-by-one bites everyone once. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<table>
+<tr><th>Policy</th><th>Retries after first try</th><th>Max total executions</th></tr>
+<tr><td><code>{ times: 5 }</code></td><td>5</td><td>6</td></tr>
+<tr><td><code>Schedule.recurs(3)</code></td><td>3</td><td>4</td></tr>
+<tr><td><code>{ times: 0 }</code></td><td>0</td><td>1 (a no-op)</td></tr>
+</table>
+<p>The docstring states it plainly: "the source effect is always evaluated once before any retry policy is applied." Keep that fixed cost in mind whenever you budget attempts.</p>
+
+<h2>4. Retry only what is worth retrying</h2>
+<p>A blind <code>times</code> cap retries <em>every</em> typed error the same way. Two predicates let you be selective: <code>while</code> keeps retrying while it returns true, <code>until</code> stops once it returns true. Both take the error and may return a boolean <em>or</em> an <code>Effect&lt;boolean&gt;</code> when the decision is itself effectful. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class RequestError extends Schema.TaggedError&lt;RequestError&gt;()("RequestError", {
+  retryable: Schema.Boolean
+}) {}
+
+declare const request: Effect.Effect&lt;string, RequestError&gt;
+
+// Retry the transient ones; let a non-retryable failure fail fast.
+const resilient = request.pipe(
+  Effect.retry({
+    times: 5,
+    while: (error) =&gt; error.retryable
+  })
+)
+
+// The mirror image: stop as soon as the error is one we cannot fix.
+const untilFatal = request.pipe(
+  Effect.retry({
+    times: 5,
+    until: (error) =&gt; !error.retryable
+  })
+)</code></pre>
+<div class="callout"><strong><code>while</code> can also narrow the type — but only on its own.</strong> Pass it a <em>type-guard refinement</em> instead of a plain boolean and <code>E</code> shrinks by the errors it excludes — the retryable subset is retried, the rest is considered handled by the policy and drops out of the channel. The catch is the order in which the result type is computed (<code>Effect.ts:7971</code>): <code>schedule</code> is tested first, then <code>times</code>, and only then the <code>while</code> refinement. So <code>{ times: 5, while: isRetryable }</code> keeps <code>E</code> whole — the <code>times</code> branch matches first. If you want the narrowing, let the refinement be the whole policy: <code>{ while: isRetryable }</code>.</div>
+
+<h2>5. When to wait — schedules for timing and backoff</h2>
+<p>Retrying instantly is often the worst choice: a struggling service sees every client hammer it in lockstep. A <code>Schedule</code> describes the delay pattern. The four you will reach for most: <a href="https://effect.website/docs/v4/scheduling/using-schedules/">[docs]</a></p>
+<table>
+<tr><th>Schedule</th><th>Delay pattern</th></tr>
+<tr><td><code>Schedule.spaced("1 seconds")</code></td><td>Fixed gap of 1s between every attempt</td></tr>
+<tr><td><code>Schedule.exponential("250 millis")</code></td><td>250ms, 500ms, 1s, 2s … (doubling)</td></tr>
+<tr><td><code>Schedule.recurs(3)</code></td><td>No extra delay; just a 3-retry cap</td></tr>
+<tr><td><code>Schedule.jittered</code></td><td>Randomises each delay by ±20% — spreads the herd</td></tr>
+</table>
+<p>Schedules combine. <code>Schedule.min([...])</code> runs while <em>any</em> member continues and outputs the <em>fastest</em> delay, so pairing it with a <code>spaced</code> cap keeps exponential growth from ever waiting more than the cap. <code>Schedule.max([...])</code> runs only while <em>all</em> continue and outputs the <em>slowest</em> delay — the tool for "backoff <em>and</em> a hard attempt cap". <a href="https://effect.website/docs/v4/scheduling/using-schedules/">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schedule } from "effect"
+
+// 250ms, 500ms, 1s, 2s, 4s … but never longer than 10s,
+// never more than 5 retries, and jittered so clients don't sync up.
+const policy = Schedule.min([
+  Schedule.exponential("250 millis"),
+  Schedule.spaced("10 seconds")
+]).pipe(
+  Schedule.jittered,
+  Schedule.upTo({ times: 5 })
+)
+
+const resilient = request.pipe(Effect.retry(policy))</code></pre>
+<p>When the retry decision needs to read the error, use the <strong>builder</strong> form — the <code>$</code> helper fixes the schedule's input type to your error so <code>Schedule.while</code> can inspect it. <a href="https://effect.website/docs/v4/scheduling/using-schedules/">[docs]</a></p>
+<pre><code class="language-typescript">const retryableOnly = request.pipe(
+  Effect.retry(($) =&gt;
+    $(Schedule.exponential("200 millis")).pipe(
+      Schedule.while(({ input }) =&gt; input.retryable)
+    )
+  )
+)</code></pre>
+
+<h2>6. <code>retryOrElse</code> — a fallback once you give up</h2>
+<p>Retrying delays the inevitable, it does not resolve it. When the schedule is finally exhausted, <code>Effect.retryOrElse</code> runs a fallback instead of propagating the error — the place to serve cache, degrade, or translate to a domain error. The fallback receives the <strong>final error</strong> and the schedule's <strong>output</strong> (e.g. how many retries ran). <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schedule } from "effect"
+
+const program = Effect.retryOrElse(
+  request,
+  Schedule.recurs(2),
+  (error, retries) =&gt;
+    Effect.succeed(`served cache after ${error._tag} and ${retries} retries`)
+)</code></pre>
+<div class="callout"><strong>A defect short-circuits everything.</strong> If the cause contains a defect, retrying stops immediately, the typed errors in that cause are re-raised as defects, and the <code>orElse</code> fallback <em>does not run</em>. Your fallback is a plan for expected failures — not a catch-all for bugs.</div>
+
+<h2>7. The hard rule: defects and interruptions never retry</h2>
+<p>This is the sharp edge of the whole lesson, so it is worth stating exactly. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+<div class="diagram">cause contains…                         Effect.retry does…
+─────────────────────────────           ─────────────────
+only a typed failure (Fail)             retry per the policy
+a defect (Die)                          stop; re-raise as a defect
+only an interruption (Interrupt)        stop; stay interrupted
+a typed failure + an interruption       retry  (the typed error drives it)</div>
+<p>The logic is deliberate: a defect means an invariant broke, so trying again would just break it again more slowly; an interruption means the caller no longer wants the result, so retrying would fight the cancellation. If you genuinely need to retry something that arrives as a defect, you must first <em>translate</em> it into a typed error at a boundary — with <a href="0022-sandboxing-and-cause.html"><code>catchCause</code>/<code>catchDefect</code></a> — and only then retry. Do that sparingly; defect handling belongs at supervision boundaries, not deep in business logic.</p>
+
+<h2>8. Picking the tool</h2>
+<table>
+<tr><th>You want to…</th><th>Use</th></tr>
+<tr><td>Retry every typed failure N times</td><td><code>Effect.retry({ times: N })</code></td></tr>
+<tr><td>Retry only transient errors</td><td><code>{ while: e =&gt; e.retryable }</code> or a schedule <code>while</code></td></tr>
+<tr><td>Wait a fixed gap between tries</td><td><code>Schedule.spaced("…")</code></td></tr>
+<tr><td>Back off exponentially, with a ceiling</td><td><code>Schedule.min([exponential, spaced(cap)])</code></td></tr>
+<tr><td>Back off <em>and</em> cap attempts</td><td><code>Schedule.max([exponential, recurs(n)])</code></td></tr>
+<tr><td>Spread out retries across clients</td><td><code>Schedule.jittered</code></td></tr>
+<tr><td>Bound a rich schedule by count/time</td><td><code>Schedule.upTo({ times, duration })</code></td></tr>
+<tr><td>Run a fallback after giving up</td><td><code>Effect.retryOrElse(effect, schedule, h)</code></td></tr>
+<tr><td>Repeat on <em>success</em>, not failure</td><td><code>Effect.repeat(schedule)</code></td></tr>
+</table>
+<p>The last row is the sanity check that retry lives on the failure side: if your repetition is driven by successful values — polling, heartbeat — you want <code>Effect.repeat</code>, not <code>Effect.retry</code>. <a href="https://effect.website/docs/v4/error-management/retrying.md">[docs]</a></p>
+
+<h2>9. Drills — predict first, then reveal</h2>
+<p>Five situations. Two of them are off-by-one traps and one is a schedule that does the opposite of what it reads like.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · count the runs</span><code>request</code> fails on every attempt. You run it with <code>Effect.retry({ times: 5 })</code>. How many times does <code>request</code> execute — and what about <code>{ times: 0 }</code>?</summary>
+<div class="answer">
+<p>Five times retried <em>after</em> the first attempt: <strong>6 executions</strong> total, and the last failure is propagated. <code>{ times: 0 }</code> gives exactly <strong>1 execution</strong> — a no-op, not "fail without trying".</p>
+<p>The docstring is the reason: "the source effect is always evaluated once before any retry policy is applied." The first run is a fixed cost that no policy can remove, so every policy you write is really "N <em>additional</em> attempts". Same arithmetic for schedules: <code>Schedule.recurs(3)</code> is 3 retries, 4 executions.</p>
+<p>This bites when the retry budget is really a time or cost budget. Six attempts at a 30-second timeout is three minutes, not the two-and-a-half you budgeted when you thought of "5 attempts" — and if attempts are billed, you are paying for one more than you planned.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · min caps the delay, not the attempts</span>You want exponential backoff with a ceiling <em>and</em> at most 5 attempts, so you write <code>Schedule.min([Schedule.exponential("250 millis"), Schedule.recurs(5)])</code>. What does this schedule actually do?</summary>
+<div class="answer">
+<p>It retries <strong>forever, with no delay at all</strong> — the exact opposite of the intent.</p>
+<p><code>Schedule.min</code> continues while <em>any</em> member continues, and outputs the <em>fastest</em> delay. Here <code>exponential</code> never stops, so the combined schedule never stops either — the <code>recurs(5)</code> attempt cap is simply ignored. And since <code>recurs</code> carries no delay, the fastest of the two is zero, so the exponential backoff you wrote is discarded too. One wrong combinator, and you have built a hot retry loop against a struggling service.</p>
+<p>The two combinators are not interchangeable:</p>
+<table>
+<tr><th></th><th>Continues while…</th><th>Outputs</th><th>Use for</th></tr>
+<tr><td><code>Schedule.min</code></td><td>any member continues</td><td>the fastest delay</td><td>capping <em>delay</em> (with a <code>spaced</code> ceiling)</td></tr>
+<tr><td><code>Schedule.max</code></td><td>all members continue</td><td>the slowest delay</td><td>backoff <em>and</em> an attempt cap</td></tr>
+</table>
+<p>So the ceiling case is <code>min([exponential, spaced("10 seconds")])</code>, and the attempt cap is <code>max([exponential, recurs(5)])</code> — or, more readably, either of them followed by <code>Schedule.upTo({ times: 5 })</code>. Notice which word does the work: with <code>max</code>, the schedule ends when the <em>shortest-lived</em> member ends, which is exactly what a cap means.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · retry the retryable ones</span><code>request: Effect&lt;string, RequestError&gt;</code>, where <code>RequestError</code> has a <code>retryable: boolean</code>. You apply <code>retry({ times: 5, while: (error) =&gt; error.retryable })</code>. The server returns a permanent <code>401</code> (<code>retryable: false</code>). What happens — and what is <code>E</code>?</summary>
+<div class="answer">
+<p>One execution, and the failure propagates immediately. The policy declined before spending a single retry.</p>
+<p><code>E</code> is still <code>RequestError</code>. <code>while</code> with a plain boolean predicate changes <em>behavior</em>, not the type: the compiler has no way to know that "retryable === false" implies the error was handled, so nothing is subtracted from the channel.</p>
+<p>A <em>type-guard refinement</em> is the version that can also shrink the channel — <code>while: (e): e is RetryableError =&gt; e.retryable</code> on a union lets the result type become <code>Exclude&lt;E, RetryableError&gt;</code>, admitting that the non-retryable members are handled by the policy. Same reasoning as <a href="0019-selective-recovery.html">Lesson 19</a>'s <code>catchIf</code>: a predicate decides at runtime, a refinement also decides in the type.</p>
+<p>Except in the snippet above, where it does not help — and the reason is instructive. <code>Effect.retry</code> computes its result type by testing the options object in order (<code>Effect.ts:7971</code>): <code>schedule</code> first, then <code>times</code>, then the <code>until</code>/<code>while</code> refinements. Because this call passes <code>times</code>, that branch matches and the result stays <code>E</code>, refinement or not. So adding a guard here buys you nothing at the type level: to get the narrower <code>E</code> you must let the refinement be the entire policy — <code>{ while: isRetryable }</code> — and express the attempt cap in the refinement or a schedule instead.</p>
+<p>Either way, the honest reading of "I only retry transient errors" is this: the non-retryable failure is not being <em>handled</em>, it is being <em>honored</em>. Fail fast is the correct outcome for a 401 — and the caller still has to do something sensible with it.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the bug that skips your fallback</span>You wrap a flaky call in <code>Effect.retryOrElse(request, Schedule.recurs(2), fallback)</code> to serve cache when retries run out. On the first attempt, the call throws a <code>TypeError</code>. Does <code>fallback</code> run? And what if the same attempt had produced a typed failure <em>and</em> an interruption instead?</summary>
+<div class="answer">
+<p><strong>Defect:</strong> no. Retrying stops immediately, the typed errors in that cause are re-raised as defects, and the <code>orElse</code> fallback <em>does not run</em>. One execution, and the bug escapes the whole structure.</p>
+<p><strong>Typed failure + interruption:</strong> yes — the retry proceeds, because the typed error drives the policy. An interruption alongside a typed error does not block retrying.</p>
+<p>Note that this is <a href="0022-sandboxing-and-cause.html">Lesson 22</a>'s "defects always take precedence" rule in a new costume. A defect is not a reason the schedule can be consulted about, and it is not something a fallback is allowed to paper over. If you genuinely need to retry something that arrives as a defect, the move is explicit and two-step: translate it into a typed error at a boundary with <code>catchCause</code>/<code>catchDefect</code>, <em>then</em> retry — and do that sparingly.</p>
+<p>The design intent is easy to state and worth trusting: your fallback is a plan for expected failures, not a catch-all for bugs.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · the error after giving up</span>The schedule is exhausted and the effect is still failing. Is the propagated error something new — a <code>RetriesExhausted</code>, or the final error wrapped with the attempt count?</summary>
+<div class="answer">
+<p>Neither. The <strong>last failure is propagated unchanged</strong>, and <code>Effect.retry</code> returns the same <code>E</code> it was given.</p>
+<p>This is worth noticing as a contrast, because retry is the one operator in this part of the series that changes <em>neither</em> channel. Recovery shrinks <code>E</code> (Lessons 19–20), transformation reshapes it (21), <code>filterOrFail</code> grows it (21), sandboxing swaps it for a <code>Cause</code> (22). Retrying is orthogonal to the type: same success type, same error type, just more attempts before the answer is final.</p>
+<p>Consequences follow. The attempt count is not in the error, so if you need it — for a log line, a metric, a "tried N times" message — that is what <code>retryOrElse</code> is for, since its fallback receives both the final error and the schedule's output. And because the type does not change, a caller cannot distinguish "failed once" from "failed six times" — which is usually right, and occasionally exactly the thing you need to change.</p>
+</div>
+</details>
+
+<h2>10. Check yourself</h2>
+
+<div class="quiz" data-answer="1">
+  <p class="q">1. <code>Effect.retry({ times: 5 })</code> allows at most…</p>
+  <button class="opt">six retries after the first attempt</button>
+  <button class="opt">five retries after the first attempt</button>
+  <button class="opt">six retries including the first attempt</button>
+  <button class="opt">five retries including the first attempt</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. Which failure is never retried by the retry policy?</p>
+  <button class="opt">a typed transient network failure</button>
+  <button class="opt">a retryable tagged service error</button>
+  <button class="opt">a temporarily unavailable external resource</button>
+  <button class="opt">a defect or an interruption</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">3. <code>Effect.retry(request, Schedule.recurs(3))</code> performs at most…</p>
+  <button class="opt">three retries after the first attempt</button>
+  <button class="opt">four retries after the second attempt</button>
+  <button class="opt">three retries before the first attempt</button>
+  <button class="opt">four retries before the second attempt</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="2">
+  <p class="q">4. <code>Effect.retryOrElse</code> runs its fallback when…</p>
+  <button class="opt">the source effect succeeds early</button>
+  <button class="opt">the first attempt fails immediately</button>
+  <button class="opt">the retry schedule becomes exhausted</button>
+  <button class="opt">the typed failures are defects</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>11. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/retrying.md">Retrying</a> in the v4 Error Management guide — it covers <code>Effect.retry</code>, the options object, <code>Schedule.recurs</code>, and <code>retryOrElse</code>, and states the rule that defects and interruptions are never retried. For the delay machinery, continue into <a href="https://effect.website/docs/v4/scheduling/using-schedules/">Using Schedules</a>. Mirror for offline reading: <code>_scratchpad/error-docs/retrying.md</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a> (its <em>Timeout · retry · accumulation</em> section is this lesson's cheat sheet). Next up: <strong>timing out</strong> — <code>Effect.timeout</code>, <code>timeoutOption</code>, and <code>timeoutOrElse</code>, and why they interrupt rather than fail. Back to <a href="0019-selective-recovery.html">Lesson 19</a> if you still owe a permanent error a proper recovery instead of a retry.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "how do I retry with a cap <em>and</em> exponential backoff at the same time?" is a great next question.</div>
+
+<footer>Lesson 23 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

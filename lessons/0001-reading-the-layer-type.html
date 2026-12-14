@@ -47,7 +47,35 @@ const DatabaseLive = Layer.effect(
 </ul>
 <p>Requirements form a <strong>union</strong>: every dependency is named. Providing the layer subtracts them from the outer requirement set.</p>
 
-<h2>4. Check yourself</h2>
+<h2>4. Drills — predict first, then reveal</h2>
+<p>Three readings of the same type. Commit to an answer before you open a card.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · which way round?</span>A teammate reads <code>Layer&lt;Database, never, Config&gt;</code> as "gives <code>Config</code>, cannot fail, needs <code>Database</code>". What does the type actually say?</summary>
+<div class="answer">
+<p>The other way round: it <strong>gives</strong> <code>Database</code>, <strong>cannot fail</strong>, and <strong>needs</strong> <code>Config</code>. The slots are <code>Layer&lt;Out, Error, In&gt;</code> — what it produces first, then the construction error, then what must be supplied before it can build.</p>
+<p>The confusion is invited by the doc comments, which name the first slot <code>RequirementsOut</code> and the third <code>RequirementsIn</code>. Both contain the word "requirements", but only the third is a thing you must provide — the first is what you <em>get</em>. Read it as "gives → may fail with → needs" and the order stops tripping you.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · where can you catch it?</span>Building <code>Database.layer</code> can fail with <code>DatabaseConfigError</code>. Where must a <code>catchTag("DatabaseConfigError", …)</code> handler sit for it to ever run?</summary>
+<div class="answer">
+<p>On the effect <em>after</em> <code>Effect.provide(program, Database.layer)</code> — at the provide site and outside it.</p>
+<p>The construction error does not exist in <code>program</code>'s channel beforehand: <code>program</code> merely <em>requires</em> <code>Database</code>, and providing the layer is the moment that requirement is turned into a possible failure. A handler wrapped around code that never triggers a build has nothing to catch, and a handler inside <code>Database.query</code> never sees it either — by then the layer built successfully. This is why <a href="0009-when-layers-fail.html">Lesson 9</a> handles layer errors at the layer with <code>Layer.catch*</code>, and the resulting effect-level error at the edge.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · the leak, in one line</span>A service is written as <code>readonly query: (sql: string) =&gt; Effect.Effect&lt;Rows, DbError, Config&gt;</code> "so the method can read <code>Config</code>". What did that buy, and what did it cost?</summary>
+<div class="answer">
+<p>It bought nothing a layer could not already do, and it cost the entire point of the boundary.</p>
+<p>The <code>Config</code> in that third slot is a requirement on <em>every caller</em>: any code that uses the service, including a one-line unit test, must now supply <code>Config</code>. And <code>layerWithoutDependencies</code> can no longer substitute a fake config, because the dependency is baked into the method signature instead of the constructor.</p>
+<p>The correct shape keeps the method at <code>Effect&lt;Rows, DbError&gt;</code> (requirements <code>never</code>) and yields <code>Config</code> once inside <code>make</code>. Then <code>Config</code> appears exactly once — in <code>Layer&lt;Database, …, Config&gt;</code>, where it belongs and where tests can replace it. That is <a href="0004-defining-services-the-official-way.html">Lesson 4</a>'s pattern, and the reason the two statics exist at all.</p>
+</div>
+</details>
+
+<h2>5. Check yourself</h2>
 
 <div class="quiz" data-answer="1">
   <p class="q">1. The middle type parameter of <code>Layer&lt;Out, E, In&gt;</code> is…</p>
@@ -84,7 +112,7 @@ const DatabaseLive = Layer.effect(
   <div class="feedback"></div>
 </div>
 
-<h2>5. Primary source</h2>
+<h2>6. Primary source</h2>
 <p>Read the first half of <a href="https://effect.website/docs/v4/requirements-management/layers.md">Effect docs — Managing Layers</a> (up to "Combining Layers"). It is short and matches this lesson exactly.</p>
 
 <p>Companion reference: <a href="../reference/layers-quick-reference.html">Layers Quick Reference</a>. Next lesson: merge vs <code>provide</code> vs <code>provideMerge</code> — wiring the graph.</p>

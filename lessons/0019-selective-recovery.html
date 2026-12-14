@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lesson 19 — Selective Recovery · Effect Error Management</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Effect · Lesson 19 · Error Management</p>
+<h1>Selective recovery</h1>
+<p class="muted">Goal: recover from <em>exactly</em> the failures you can actually handle — and leave every other error visible in the type.</p>
+
+<p><a href="0018-failures-as-values.html">Lesson 18</a> made failure <em>inspectable</em>. Now you act on it. Every operator here answers the same question — <em>"what do I do instead?"</em> — but the good ones answer it for one failure at a time. The core idea of this lesson: <strong>a selective catch removes exactly the errors it handled from <code>E</code></strong>. Everything you did <em>not</em> handle stays in the type, so the compiler keeps reminding you it's still there. A broad catch erases that reminder. <a href="https://effect.website/docs/v4/error-management/fallback.md">[docs]</a></p>
+
+<h2>1. Recovery is a narrowing operation</h2>
+<p>Read the error channel before and after a recovery step. The difference is your safety net — whatever is left still has to be dealt with somewhere upstream.</p>
+<div class="diagram">Effect&lt;string, NetworkError | ValidationError&gt;
+        │  catchTag("NetworkError", …)
+        ▼
+Effect&lt;string, ValidationError&gt;          ← the rest stays in the type
+
+Effect&lt;string, NetworkError | ValidationError&gt;
+        │  catch(…)                        ← same job, but deletes everything
+        ▼
+Effect&lt;string, never&gt;</div>
+<p>Both recover from <code>NetworkError</code>. Only the first one tells the compiler that <code>ValidationError</code> is still unhandled. That visible remainder is the whole point of doing this <em>selectively</em>.</p>
+
+<h2>2. <code>catch</code> — the broad net</h2>
+<p><code>Effect.catch</code> recovers from <strong>every typed error</strong> with one fallback effect. It never touches defects or interruptions — those rip straight through. Reaching for it first is the single most common way to swallow errors you never meant to handle. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+declare const request: Effect.Effect&lt;string, NetworkError | ValidationError&gt;
+
+// Effect&lt;string, never&gt; — the whole error channel is gone
+const lenient = request.pipe(
+  Effect.catch((error) =&gt; Effect.succeed(`recovered: ${error._tag}`))
+)</code></pre>
+<div class="callout"><strong>Use <code>catch</code> last, not first.</strong> It is the right tool when your fallback genuinely resolves <em>any</em> failure of that effect — a top-level default, a test helper, a deliberately forgiving boundary. It is the wrong tool when you only know how to fix one kind of failure: there, a broad <code>catch</code> turns "I don't know what this is" into a silent success.</div>
+
+<h2>3. <code>catchTag</code> — one tag, or a list</h2>
+<p>Errors built with <code>Schema.TaggedError</code> (and the lightweight <code>Data.TaggedError</code>) carry a readonly <code>_tag</code>. <code>catchTag</code> matches that field and handles <strong>only</strong> the named error, removing just that member from <code>E</code>. It also accepts a non-empty <strong>array of tags</strong> when several errors share the same recovery. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Schema } from "effect"
+
+class NetworkError extends Schema.TaggedError&lt;NetworkError&gt;()("NetworkError", {
+  status: Schema.Int
+}) {}
+class ValidationError extends Schema.TaggedError&lt;ValidationError&gt;()("ValidationError", {
+  field: Schema.String
+}) {}
+
+declare const request: Effect.Effect&lt;string, NetworkError | ValidationError&gt;
+
+// Effect&lt;string, ValidationError&gt; — only NetworkError was recovered
+const withCache = request.pipe(
+  Effect.catchTag("NetworkError", (error) =&gt;
+    Effect.succeed(`cached after ${error.status}`)
+  )
+)
+
+// one handler for several tags → Effect&lt;string, never&gt;
+const defaulted = request.pipe(
+  Effect.catchTag(["NetworkError", "ValidationError"], () =&gt;
+    Effect.succeed("default")
+  )
+)</code></pre>
+<p>Tags must be <strong>unique</strong> across your error classes. <code>catchTag</code> matches by the <code>_tag</code> string, and TypeScript cannot detect two classes that happen to share one.</p>
+
+<h2>4. <code>catchTags</code> — a handler per tag</h2>
+<p>When each tagged error deserves its own recovery, reach for the table form. Every key is a tag; every value is that tag's handler. Keys you don't list stay in <code>E</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">const handled = request.pipe(
+  Effect.catchTags({
+    NetworkError: (error) =&gt; Effect.succeed(`network ${error.status}`),
+    ValidationError: (error) =&gt; Effect.succeed(`invalid ${error.field}`)
+  })
+)
+// Effect&lt;string, never&gt; — every member of the union got a handler</code></pre>
+<p>Catch only one of the two and the other remains in the type. That is <code>catchTags</code> behaving exactly like <code>catchTag</code> — selective by construction.</p>
+
+<h2>5. <code>catchIf</code> and <code>catchFilter</code> — recover by condition</h2>
+<p>Not every error is tagged. <code>catchIf</code> selects with a <strong>predicate</strong> or a <strong>type-guard refinement</strong>; a refinement both matches and narrows the type. <code>catchFilter</code> does the same with a reusable, composable <code>Filter</code> — <code>Filter.tagged("NetworkError")</code> is the common one. A narrowing filter removes the handled subtype from <code>E</code>. <a href="https://effect.website/docs/v4/error-management/expected-errors.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect, Filter } from "effect"
+
+// match a status code on an untagged error
+const notFound = Effect.fail(404).pipe(
+  Effect.catchIf(
+    (status) =&gt; status === 404,
+    () =&gt; Effect.succeed("not found")
+  )
+)
+
+// reusable, composable selection logic
+const cached = request.pipe(
+  Effect.catchFilter(Filter.tagged("NetworkError"), () =&gt;
+    Effect.succeed("using cache")
+  )
+)</code></pre>
+<p>Use <code>catchTag</code>/<code>catchTags</code> when you have tags — they read better and narrow precisely. Reach for <code>catchIf</code>/<code>catchFilter</code> when the discriminator is a <em>value</em> (a status code, a flag) or when the same selection is reused in several places.</p>
+
+<h2>6. The <code>orElse</code> argument — handle one, default the rest</h2>
+<p><code>catchTag</code>, <code>catchTags</code>, <code>catchIf</code>, and <code>catchFilter</code> all take an optional third argument: a handler for the errors you did <strong>not</strong> match. This is the precise middle ground between "handle one tag" and "handle everything". <a href="https://effect.website/docs/v4/error-management/fallback.md">[docs]</a></p>
+<pre><code class="language-typescript">const resilient = request.pipe(
+  Effect.catchTag(
+    "NetworkError",
+    // the error we know how to fix
+    () =&gt; Effect.succeed("cached"),
+    // everything else: log it and degrade gracefully
+    (other) =&gt;
+      Effect.logWarning(`unhandled ${other._tag}`).pipe(
+        Effect.as("unavailable")
+      )
+  )
+)
+// Effect&lt;string, never&gt;</code></pre>
+<p>Omit <code>orElse</code> and the unmatched errors stay in <code>E</code>. Provide it and they flow into one place — often the right spot to log and translate at a service boundary.</p>
+
+<h2>7. Fallbacks without a handler</h2>
+<p>Two operators recover without you writing a recovery effect at all. <code>orElseSucceed</code> replaces any typed failure with a lazily computed success value and empties <code>E</code>. <code>firstSuccessOf</code> runs a list of alternatives <strong>sequentially</strong>, stopping at the first success and propagating the last error if every one fails. <a href="https://effect.website/docs/v4/error-management/fallback.md">[docs]</a></p>
+<pre><code class="language-typescript">import { Effect } from "effect"
+
+// Effect&lt;number, never&gt; — the lazy value is only built on failure
+const port = loadPort("80").pipe(Effect.orElseSucceed(() =&gt; 3000))
+
+// primary → secondary → tertiary; stops at the first success
+const value = Effect.firstSuccessOf([primary, secondary, tertiary])</code></pre>
+<div class="diagram">firstSuccessOf([a, b, c])
+
+  a ──fail──► b ──fail──► c ──fail──► propagate c's error
+                 │
+                 └──success──► stop, use b's value</div>
+<p><code>orElseSucceed</code> handles <em>every</em> typed error — narrow first with a selective catch if only one failure deserves the default. <code>firstSuccessOf</code> propagates the last error if every alternative fails, and defects on an empty list; its static <code>E</code> is the union of all the alternatives' errors, which is wider than what the runtime can actually produce (Drill 5).</p>
+
+<h2>8. Picking the tool</h2>
+<table>
+<tr><th>You want to recover from…</th><th>Use</th><th>Resulting <code>E</code></th></tr>
+<tr><td>One tagged error</td><td><code>catchTag("Tag", h)</code></td><td>error type minus <code>Tag</code></td></tr>
+<tr><td>Several tags, one shared handler</td><td><code>catchTag([...], h)</code></td><td>minus those tags</td></tr>
+<tr><td>Several tags, one handler each</td><td><code>catchTags({ ... })</code></td><td>minus handled tags</td></tr>
+<tr><td>An error matching a condition</td><td><code>catchIf(pred, h)</code></td><td>minus matched errors</td></tr>
+<tr><td>An error matching a reusable filter</td><td><code>catchFilter(f, h)</code></td><td>minus matched errors</td></tr>
+<tr><td>One tag, plus a default for the rest</td><td><code>catchTag(…, orElse)</code></td><td><code>E</code> of the <code>orElse</code> handler</td></tr>
+<tr><td>Every typed error alike</td><td><code>catch(h)</code></td><td><code>never</code> (if <code>h</code> can't fail)</td></tr>
+<tr><td>Any failure → one value</td><td><code>orElseSucceed(() =&gt; v)</code></td><td><code>never</code></td></tr>
+<tr><td>Try alternatives in order</td><td><code>firstSuccessOf([...])</code></td><td>the union of all their errors</td></tr>
+</table>
+
+<h2>9. Drills — predict first, then reveal</h2>
+<p>Five situations drawn from this lesson's own examples. Commit to an answer before you tap.</p>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 1 · the net that looks narrow</span>You have <code>request: Effect&lt;string, NetworkError | ValidationError&gt;</code> and write <code>Effect.catch((error) =&gt; Effect.succeed(`recovered: ${error._tag}`))</code>. What is <code>E</code> afterwards — and what did the caller lose?</summary>
+<div class="answer">
+<p><code>never</code>. The <code>_tag</code> in that message makes the handler <em>look</em> selective, but <code>catch</code> never inspected the tag — the tag was only used to build a string. <code>ValidationError</code> is now an ordinary success value, indistinguishable from a real recovery.</p>
+<p>This is the failure mode the whole lesson is about: the compiler was holding a reminder for you (<code>ValidationError</code> still unhandled) and a broad <code>catch</code> deleted it. Same syntax, one character of difference in intent, no type error to warn you.</p>
+<pre><code class="language-typescript">// still Effect&lt;string, ValidationError&gt; — the remainder stays visible
+request.pipe(Effect.catchTag("NetworkError", () =&gt; Effect.succeed("cached")))</code></pre>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 2 · who inherits the error</span><code>catchTag("NetworkError", h)</code> leaves <code>ValidationError</code> in <code>E</code>. Now you add an <code>orElse</code> handler that covers everything else — but that handler itself fails with a <code>ServiceUnavailable</code>. What is <code>E</code> now?</summary>
+<div class="answer">
+<p><code>ServiceUnavailable</code> — and only that. Recovery does not <em>delete</em> an error channel; it <strong>replaces</strong> the matched member with whatever the handler's own <code>E</code> is. <code>orElse</code> funnels the unmatched remainder into one place, and if that place can fail, its failure becomes the new bottom line.</p>
+<p>The signature makes it explicit — the result is <code>E2 | E3</code>, the handler's errors, with no trace of the original union. That is exactly why <code>orElse</code> is the right shape at a service boundary: you can log and translate the unknown, and the type still refuses to let the caller pretend it can't happen.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 3 · recovers, but does not narrow</span>This runs and returns <code>"not found"</code>: <code>Effect.fail(404).pipe(Effect.catchIf((status) =&gt; status === 404, () =&gt; Effect.succeed("not found")))</code>. What is the error channel of the result?</summary>
+<div class="answer">
+<p>Still <code>number</code>. It recovered at runtime and narrowed nothing at the type level.</p>
+<p>A bare <code>Predicate</code> tells the compiler only "boolean" — there is nothing to subtract, so the overload keeps <code>E</code> whole. A <code>Refinement</code> does narrow, but only when the matched set is a removable member of the union: <code>Exclude&lt;404 | 500, 404&gt;</code> is <code>500</code>, while <code>Exclude&lt;number, 404&gt;</code> is still <code>number</code>, because <code>number</code> is infinite.</p>
+<p>So <code>catchIf</code> buys you a runtime decision, and sometimes a type-level one. Know which you just bought: if the discriminator is a value like a status code on a plain <code>number</code>, the compiler will keep insisting the error can still occur — correctly, since it cannot prove otherwise.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 4 · the failure that isn't in the channel</span><code>Effect.die(new Error("bug")).pipe(Effect.orElseSucceed(() =&gt; 3000))</code> — do you get <code>3000</code>?</summary>
+<div class="answer">
+<p>No. The fiber dies with the defect.</p>
+<p>Every operator in this lesson acts on the <em>typed</em> channel only. A defect is not a value of <code>E</code>, so <code>orElseSucceed</code>, <code>catch</code>, and <code>catchTag</code> all walk straight past it — no handler runs, no default is substituted. This is <a href="0017-the-two-channels.html">Lesson 17</a> restated as a trap: the word "orElse" suggests a safety net, but the net has a hole cut exactly to the shape of <code>E</code>.</p>
+<p>If you genuinely need to intercept a defect, that is a deliberate, explicit move — <code>catchDefect</code>, or <code>sandbox</code> at a supervision boundary (<a href="0022-sandboxing-and-cause.html">Lesson 22</a>). Never by assumption.</p>
+</div>
+</details>
+
+<details class="drill">
+<summary><span class="drill-num">Drill 5 · what is left after firstSuccessOf</span><code>firstSuccessOf([readPrimary, readSecondary, readReplica])</code>, where the three fail with <code>DBError</code>, <code>DBError</code>, and <code>ReplicaTimeout</code>. Predict the type of <code>E</code> — and which error can actually surface.</summary>
+<div class="answer">
+<p>The type is <code>DBError | ReplicaTimeout</code>: the <strong>union of every alternative's errors</strong>. The signature returns <code>Error&lt;Eff&gt;</code>, and that conditional type distributes over the inferred element union — so all three alternatives contribute.</p>
+<p>At runtime only the <em>last</em> error can ever surface, because the combinator stops at the first success and, if none succeed, propagates the final failure. The type is deliberately conservative: it makes you handle errors you may never see, which is the safe direction to be wrong in.</p>
+<p>Two consequences worth keeping. If the alternatives fail with unrelated error types, the union is your problem to narrow (<code>catchTag</code>, <code>catchIf</code>) — the "last one wins" rule is not in the type. And an empty list is a <em>defect</em>, not a typed failure, so an empty alternatives array is a bug in your wiring, not a yieldable error.</p>
+</div>
+</details>
+
+<h2>10. Check yourself</h2>
+
+<div class="quiz" data-answer="2">
+  <p class="q">1. <code>Effect.catch</code> recovers from…</p>
+  <button class="opt">every defect and also all interruptions</button>
+  <button class="opt">some typed errors but not defects</button>
+  <button class="opt">every typed error but not defects</button>
+  <button class="opt">every typed error and all defects</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="3">
+  <p class="q">2. <code>catchTag</code>'s array form is right when…</p>
+  <button class="opt">when each tag needs its own handler</button>
+  <button class="opt">when only one specific error tag occurs</button>
+  <button class="opt">when defects should be caught as well</button>
+  <button class="opt">when several different tags share one handler</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="1">
+  <p class="q">3. The optional <code>orElse</code> argument on <code>catchTag</code> is for…</p>
+  <button class="opt">retrying the matching error once more</button>
+  <button class="opt">handling every other unmatched error too</button>
+  <button class="opt">replacing the success value that succeeded</button>
+  <button class="opt">widening the typed error channel again</button>
+  <div class="feedback"></div>
+</div>
+
+<div class="quiz" data-answer="0">
+  <p class="q">4. <code>firstSuccessOf([a, b, c])</code> runs them and…</p>
+  <button class="opt">stops at the first success</button>
+  <button class="opt">runs every effect to completion</button>
+  <button class="opt">runs them concurrently in parallel</button>
+  <button class="opt">fails if any one fails</button>
+  <div class="feedback"></div>
+</div>
+
+<h2>11. Primary source</h2>
+<p>Read <a href="https://effect.website/docs/v4/error-management/fallback.md">Fallback</a> for <code>catch</code>, <code>orElseSucceed</code>, and <code>firstSuccessOf</code>, and the <a href="https://effect.website/docs/v4/error-management/expected-errors.md#catching-selected-errors">Catching Selected Errors</a> section for <code>catchTag</code>, <code>catchTags</code>, <code>catchIf</code>, and <code>catchFilter</code>.</p>
+
+<p>Companion reference: <a href="../reference/errors-quick-reference.html">Errors Quick Reference</a>. Next up: <strong>nested reasons</strong> — <code>catchReason</code>, <code>catchReasons</code>, and <code>unwrapReason</code>, for errors that carry another tagged error inside a <code>reason</code> field. Back to <a href="0018-failures-as-values.html">Lesson 18</a> if turning failures into values still feels fuzzy.</p>
+
+<div class="callout">Questions? Ask your teacher (this agent) anything unclear — "when should I use <code>catchTags</code> versus a chain of <code>catchTag</code> calls?" is a great next question.</div>
+
+<footer>Lesson 19 of the Effect Services, Layers &amp; Error Management series · Mission: <code>MISSION.md</code> · Built from effect.website v4 docs and local source (effect@4.2.1) · <a href="../index.html">All lessons</a></footer>
+</main>
+<script>
+document.querySelectorAll('.quiz').forEach(q => {
+  const answer = Number(q.dataset.answer);
+  const buttons = [...q.querySelectorAll('.opt')];
+  const feedback = q.querySelector('.feedback');
+  buttons.forEach((btn, i) => btn.addEventListener('click', () => {
+    buttons.forEach(b => b.disabled = true);
+    if (i === answer) {
+      btn.classList.add('correct');
+      feedback.textContent = '✓ Correct.';
+      feedback.className = 'feedback ok';
+    } else {
+      btn.classList.add('wrong');
+      buttons[answer].classList.add('correct');
+      feedback.textContent = '✗ Not quite — the highlighted option is correct.';
+      feedback.className = 'feedback bad';
+    }
+  }));
+});
+</script>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>

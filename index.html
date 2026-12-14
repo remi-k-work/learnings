@@ -3,16 +3,16 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Effect Services &amp; Layers — Lessons</title>
+<title>Effect Services, Layers &amp; Error Management — Lessons</title>
 <link rel="stylesheet" href="assets/lesson.css">
 </head>
 <body>
 <main>
 <p class="kicker">Course · Effect v4</p>
-<h1>Effect Services &amp; Layers</h1>
-<p class="muted">A short, self-paced series on dependency management in Effect — built from the official v4 docs and the Effect source. Best read in order.</p>
+<h1>Effect Services, Layers &amp; Error Management</h1>
+<p class="muted">A short, self-paced series on dependency management <em>and</em> failure handling in Effect — built from the official v4 docs and the Effect source. Best read in order.</p>
 
-<h2>Lessons</h2>
+<h2>Part I · Services &amp; Layers</h2>
 <ul class="lesson-list">
   <li><a href="lessons/0001-reading-the-layer-type.html"><span class="num">LESSON 01</span>Reading the Layer type — <code>Layer&lt;Out, Error, In&gt;</code>, requirement leakage, unions of requirements</a></li>
   <li><a href="lessons/0002-merging-vs-composing-layers.html"><span class="num">LESSON 02</span>Wiring the graph — merge vs provide vs provideMerge, and the layered app pattern</a></li>
@@ -32,9 +32,23 @@
   <li><a href="lessons/0016-capstone-tenant-pools-from-http-handlers.html"><span class="num">LESSON 16</span>Capstone - one handler, every idea: ManagedRuntime + LayerMap, per-tenant pools, the memo-map chain, and the whole series in one screen</a></li>
 </ul>
 
+<h2>Part II · Error Management</h2>
+<ul class="lesson-list">
+  <li><a href="lessons/0017-the-two-channels.html"><span class="num">LESSON 17</span>The two channels - expected errors (<code>Effect&lt;A, E, R&gt;</code>) vs defects, tagged errors, yieldable errors, and which failures belong in the type</a></li>
+  <li><a href="lessons/0018-failures-as-values.html"><span class="num">LESSON 18</span>Failures as values - <code>result</code>, <code>option</code>, <code>exit</code>, <code>match</code>/<code>matchCause</code>, <code>flip</code>, <code>ignore</code>, and picking the right one</a></li>
+  <li><a href="lessons/0019-selective-recovery.html"><span class="num">LESSON 19</span>Selective recovery - <code>catch</code>, <code>catchTag</code>, <code>catchTags</code>, <code>catchIf</code>, <code>catchFilter</code>, the <code>orElse</code> argument, and fallbacks</a></li>
+  <li><a href="lessons/0020-nested-reasons.html"><span class="num">LESSON 20</span>Nested reasons - an error carrying another tagged error in a <code>reason</code> field, with <code>catchReason</code>, <code>catchReasons</code>, and <code>unwrapReason</code></a></li>
+  <li><a href="lessons/0021-transforming-and-observing-errors.html"><span class="num">LESSON 21</span>Transforming &amp; observing errors - <code>mapError</code>, <code>mapBoth</code>, <code>tapError</code>/<code>tapErrorTag</code>, <code>tapDefect</code>/<code>tapCause</code>, and <code>filterOrFail</code>/<code>filterOrElse</code></a></li>
+  <li><a href="lessons/0022-sandboxing-and-cause.html"><span class="num">LESSON 22</span>Sandboxing &amp; Cause - exposing the full runtime failure with <code>Effect.sandbox</code>, reading a flat <code>Cause</code>, <code>catchCause</code>/<code>catchDefect</code>, and restoring with <code>Effect.catch(Effect.failCause)</code></a></li>
+  <li><a href="lessons/0023-retrying.html"><span class="num">LESSON 23</span>Retrying - <code>Effect.retry</code> with <code>{ times, while, until, schedule }</code>, backoff via <code>Schedule.exponential</code>/<code>spaced</code>/<code>jittered</code>, <code>retryOrElse</code>, and why defects never retry</a></li>
+  <li><a href="lessons/0024-timing-out.html"><span class="num">LESSON 24</span>Timing out - a timeout is a race, not a check: <code>timeout</code>/<code>timeoutOption</code>/<code>timeoutOrElse</code>, why the source is interrupted, and how nesting with <code>retry</code> decides what you budget</a></li>
+  <li><a href="lessons/0025-accumulating-failures.html"><span class="num">LESSON 25</span>Accumulating failures - <code>Effect.validate</code> and <code>Effect.partition</code>: report every broken field, why <code>E</code> becomes a <code>NonEmptyArray</code>, and why defects never join the list</a></li>
+</ul>
+
 <h2>References</h2>
 <ul class="lesson-list">
   <li><a href="reference/layers-quick-reference.html"><span class="num">REFERENCE</span>Layers Quick Reference — constructors, composition, memoization, naming</a></li>
+  <li><a href="reference/errors-quick-reference.html"><span class="num">REFERENCE</span>Errors Quick Reference — channels, error classes, catching, Cause, retry, timeout, accumulation</a></li>
 </ul>
 
 <footer>Built with the teach skill · Source: effect.website v4 docs + local Effect checkout</footer>

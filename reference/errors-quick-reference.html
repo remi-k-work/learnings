@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Errors Quick Reference · Effect</title>
+<link rel="stylesheet" href="../assets/lesson.css">
+<link rel="stylesheet" href="../assets/hljs-github-dark.min.css">
+</head>
+<body>
+<main>
+<p class="kicker">Reference · Effect v4 (4.2.1)</p>
+<h1>Errors Quick Reference</h1>
+<p class="muted">Companion to the Error Management series (Lessons 17+). Everything here is verified against effect@4.2.1 source; links go to the official v4 docs.</p>
+
+<h2>The two channels</h2>
+<div class="diagram">        ┌─── Success value
+        │        ┌─── Typed failures a caller can recover from
+        │        │      ┌─── Requirements
+        ▼        ▼      ▼
+Effect&lt;Success, Error, Requirements&gt;
+
+defects (bugs, thrown exceptions) and interruption
+are NOT in Error — they live only in the runtime Cause</div>
+<ul>
+<li><code>Error</code> is a precise union, not "exceptions". Reading it tells you what you may recover from.</li>
+<li>Composing effects <em>unions</em> their error types automatically.</li>
+<li>Defects and interruption stay out of the type; inspect them via <code>Cause</code>/<code>Exit</code>.</li>
+</ul>
+
+<h2>Creating failures</h2>
+<table>
+<tr><th>Constructor</th><th>Result</th></tr>
+<tr><td><code>Effect.fail(error)</code></td><td>Typed failure — <code>Effect&lt;never, E&gt;</code></td></tr>
+<tr><td><code>Effect.failSync(() =&gt; error)</code></td><td>Typed failure, error built lazily at run time</td></tr>
+<tr><td><code>Effect.die(defect)</code></td><td>Defect — <code>Effect&lt;never&gt;</code>; pass an <code>Error</code> with a useful message</td></tr>
+<tr><td><code>Effect.failCause(cause)</code></td><td>Fail with a whole <code>Cause</code></td></tr>
+<tr><td>a <code>throw</code> while evaluating a callback (e.g. <code>Effect.sync</code>)</td><td>Becomes a defect</td></tr>
+<tr><td><code>Effect.orDie</code></td><td>Promotes every typed error to a defect, empties <code>E</code></td></tr>
+</table>
+
+<h2>Defining error classes</h2>
+<table>
+<tr><th>Class</th><th><code>_tag</code></th><th>Validated</th><th>Use</th></tr>
+<tr><td><code>Schema.TaggedError&lt;T&gt;()(tag, fields, annotations?)</code></td><td>yes</td><td>yes</td><td>Domain / public-API errors; serialization; <code>httpApiStatus</code></td></tr>
+<tr><td><code>Data.TaggedError(tag)&lt;{ ... }&gt;</code></td><td>yes</td><td>no</td><td>Lightweight tagged errors, hot paths</td></tr>
+<tr><td><code>Data.Error&lt;{ ... }&gt;</code></td><td>no</td><td>no</td><td>Errors that need no discrimination</td></tr>
+</table>
+<ul>
+<li>All three are <strong>yieldable</strong>: <code>yield* new MyError({...})</code> ≡ <code>yield* Effect.fail(new MyError({...}))</code>.</li>
+<li>Tags must be <strong>unique</strong>: <code>catchTag</code> matches by <code>_tag</code> string, and TypeScript can't enforce uniqueness. Two classes sharing a tag become indistinguishable.</li>
+</ul>
+
+<h2>Catching (selective → general)</h2>
+<table>
+<tr><th>Operator</th><th>Catches</th></tr>
+<tr><td><code>catchTag(tag | tag[], h, orElse?)</code></td><td>One tag, or a non-empty array of tags, with one handler</td></tr>
+<tr><td><code>catchTags({ tag: h, ... }, orElse?)</code></td><td>A table of tag-specific handlers</td></tr>
+<tr><td><code>catchIf(predicate, h, orElse?)</code></td><td>Predicate / type guard on the error</td></tr>
+<tr><td><code>catchFilter(filter, h)</code></td><td><code>Filter</code>-based selection; a narrowing filter removes the subtype from <code>E</code></td></tr>
+<tr><td><code>catch(h)</code></td><td>Every <em>typed</em> error (not defects/interruptions)</td></tr>
+<tr><td><code>catchEager(h)</code></td><td>Like <code>catch</code>; immediate evaluation when the handler is synchronous</td></tr>
+<tr><td><code>catchNoSuchElement</code></td><td><code>Cause.NoSuchElementError</code> → <code>Option</code></td></tr>
+<tr><td><code>catchReason(parent, reason, h, orElse?)</code></td><td>One nested <code>reason</code> of a tagged error</td></tr>
+<tr><td><code>catchReasons(parent, { reason: h }, orElse?)</code></td><td>Several nested reasons of one parent</td></tr>
+<tr><td><code>unwrapReason(parent)</code></td><td>Replaces the parent error with its reasons in <code>E</code></td></tr>
+<tr><td><code>catchDefect(h)</code></td><td>Defects only (boundaries)</td></tr>
+<tr><td><code>catchCause(h)</code></td><td>The complete <code>Cause</code> — failures, defects, interruptions, multiple reasons</td></tr>
+</table>
+<p class="muted">Selective catches leave unmatched errors in the channel; omitting <code>orElse</code> keeps unhandled tags in <code>E</code>.</p>
+
+<h2>Fallbacks, values &amp; matching</h2>
+<table>
+<tr><th>Operator</th><th>Effect</th></tr>
+<tr><td><code>catch(e =&gt; fallbackEffect)</code></td><td>Recover every typed error with another Effect</td></tr>
+<tr><td><code>orElseSucceed(() =&gt; value)</code></td><td>Replace any typed failure with a lazy success value</td></tr>
+<tr><td><code>firstSuccessOf([...])</code></td><td>Sequential alternatives; last error if all fail (empty ⇒ defect)</td></tr>
+<tr><td><code>result</code></td><td><code>Effect&lt;Result&lt;A, E&gt;, never&gt;</code> — typed failures only</td></tr>
+<tr><td><code>option</code></td><td><code>Effect&lt;Option&lt;A&gt;, never&gt;</code> — discards the error value</td></tr>
+<tr><td><code>exit</code></td><td><code>Effect&lt;Exit&lt;A, E&gt;, never&gt;</code> — keeps the full <code>Cause</code></td></tr>
+<tr><td><code>flip</code></td><td>Swaps success and typed-error channels</td></tr>
+<tr><td><code>match / matchEffect</code></td><td>Consume success + typed failure with pure / effectful handlers</td></tr>
+<tr><td><code>matchCause / matchCauseEffect</code></td><td>Same, but the failure handler receives the <code>Cause</code></td></tr>
+<tr><td><code>ignore</code> / <code>ignoreCause</code></td><td>Discard the value; recover typed errors / <em>every</em> cause</td></tr>
+</table>
+
+<h2>Transform &amp; observe</h2>
+<table>
+<tr><th>Operator</th><th>Effect</th></tr>
+<tr><td><code>mapError(f)</code></td><td>Transform every typed error in place (keeps defects/interruptions)</td></tr>
+<tr><td><code>mapBoth({ onFailure, onSuccess })</code></td><td>Transform both channels at once (<code>mapErrorEager</code>/<code>mapBothEager</code> too)</td></tr>
+<tr><td><code>filterOrFail(pred, f)</code></td><td>Turn a failed predicate on the success value into a typed error</td></tr>
+<tr><td><code>filterOrElse(pred, f)</code></td><td>Run another Effect when the predicate fails</td></tr>
+<tr><td><code>tapError</code> / <code>tapErrorTag</code></td><td>Observe every typed error / one tag, without handling</td></tr>
+<tr><td><code>tapCause</code> / <code>tapDefect</code></td><td>Observe the full cause / defects only</td></tr>
+</table>
+
+<h2>Cause (flat)</h2>
+<pre><code class="language-typescript">interface Cause&lt;E&gt; { readonly reasons: ReadonlyArray&lt;Reason&lt;E&gt;&gt; }
+type Reason&lt;E&gt; = Cause.Fail&lt;E&gt; | Cause.Die | Cause.Interrupt
+// Fail { error }  ·  Die { defect }  ·  Interrupt { fiberId }</code></pre>
+<ul>
+<li>Guards: <code>Cause.isFailReason</code> · <code>isDieReason</code> · <code>isInterruptReason</code> (operate on a <em>reason</em>)</li>
+<li>Predicates: <code>hasFails</code> · <code>hasDies</code> · <code>hasInterrupts</code> · <code>hasInterruptsOnly</code></li>
+<li>Extractors: <code>findError</code> → <code>Result</code> · <code>findErrorOption</code> → <code>Option</code> · <code>findDefect</code> → <code>Result</code></li>
+<li>Constructors: <code>empty</code> · <code>fail</code> · <code>die</code> · <code>interrupt</code> · <code>combine(l, r)</code> · <code>fromReasons</code> · <code>makeFailReason</code>…</li>
+<li>Render: <code>Cause.pretty(cause)</code>. Sequential and parallel reasons share one flat array — there are no <code>Sequential</code>/<code>Parallel</code> variants.</li>
+<li><code>sandbox</code>: <code>Effect&lt;A, E, R&gt; → Effect&lt;A, Cause&lt;E&gt;, R&gt;</code>. Restore with <code>Effect.catch(Effect.failCause)</code>.</li>
+</ul>
+
+<h2>Timeout · retry · accumulation</h2>
+<table>
+<tr><th>Operator</th><th>Behavior</th></tr>
+<tr><td><code>timeout(duration)</code></td><td>Fails with <code>Cause.TimeoutError</code>; a source error before the deadline is preserved</td></tr>
+<tr><td><code>timeoutOption(duration)</code></td><td>Timeout → <code>Option.none()</code>; source failures still propagate</td></tr>
+<tr><td><code>timeoutOrElse({ duration, orElse })</code></td><td>Run a fallback Effect on timeout</td></tr>
+<tr><td><code>retry({ times, while, until, schedule })</code></td><td>Retry typed failures; <code>times</code> counts retries <em>after</em> the first attempt; defects/interruptions never retry. A <code>while</code>/<code>until</code> <em>refinement</em> narrows <code>E</code> only when neither <code>schedule</code> nor <code>times</code> is also passed (the result type tests them first)</td></tr>
+<tr><td><code>retry(Schedule.recurs(3))</code></td><td>Schedule-driven timing/backoff/limits</td></tr>
+<tr><td><code>retryOrElse(effect, schedule, (error, out) =&gt; ...)</code></td><td>Fallback once the schedule is exhausted</td></tr>
+<tr><td><code>validate(items, f, { concurrency, discard })</code></td><td>Evaluate all; typed failures become one <code>NonEmptyArray&lt;E&gt;</code>; successes discarded if any failed</td></tr>
+<tr><td><code>partition(items, f, { concurrency })</code></td><td>Never fails with a typed error: <code>[Array&lt;A&gt;, Array&lt;E&gt;]</code>; a defect or interrupt still escapes</td></tr>
+<tr><td><code>all(..., { mode: "result" })</code></td><td>One <code>Result</code> per slot, input shape preserved</td></tr>
+</table>
+<p class="muted">Timeouts interrupt the source; uninterruptible regions defer interruption, so the caller may wait past the duration.</p>
+
+<h2>Boundary rules</h2>
+<ul>
+<li>Typed errors are for <strong>caller-actionable</strong> failures and public contracts. Defects are for bugs and violated invariants.</li>
+<li>Translate upstream errors into your domain vocabulary at the boundary that owns the abstraction (<code>mapError</code>/<code>catchTag</code>); guard against double-wrapping.</li>
+<li>Use <code>catchDefect</code>/<code>catchCause</code> only at supervision boundaries — and detect/re-propagate interruption rather than logging it as a failure.</li>
+<li><code>EffectReporter</code> (v4): <code>withErrorReporting</code>, <code>ErrorReporter.make</code>, <code>ErrorReporter.layer([...])</code>; per-error annotations (<code>severity</code>, <code>attributes</code>, <code>ignore</code>).</li>
+</ul>
+
+<h2>Sources</h2>
+<ul>
+<li>effect.website v4 — Error Management: <a href="https://effect.website/docs/v4/error-management/expected-errors.md">expected</a> · <a href="https://effect.website/docs/v4/error-management/unexpected-errors.md">unexpected</a> · <a href="https://effect.website/docs/v4/error-management/fallback.md">fallback</a> · <a href="https://effect.website/docs/v4/error-management/matching.md">matching</a> · <a href="https://effect.website/docs/v4/error-management/retrying.md">retrying</a> · <a href="https://effect.website/docs/v4/error-management/timing-out.md">timing out</a> · <a href="https://effect.website/docs/v4/error-management/sandboxing.md">sandboxing</a> · <a href="https://effect.website/docs/v4/error-management/error-accumulation.md">accumulation</a> · <a href="https://effect.website/docs/v4/error-management/error-channel-operations.md">channel ops</a> · <a href="https://effect.website/docs/v4/error-management/parallel-and-sequential-errors.md">parallel/sequential</a> · <a href="https://effect.website/docs/v4/error-management/yieldable-errors.md">yieldable</a></li>
+<li>Local source: <code>node_modules/effect/src/{Effect,Cause,Data,Schema}.ts</code> (4.2.1) · worked examples: <code>node_modules/effect/ai-docs/src/01_effect/04_errors/</code></li>
+</ul>
+
+<footer>Reference for the Error Management series · Effect v4 (4.2.1) · <a href="../index.html">All lessons</a> · Layers: <a href="layers-quick-reference.html">Layers Quick Reference</a></footer>
+</main>
+<script src="../assets/highlight.min.js"></script>
+<script>hljs.highlightAll();</script>
+</body>
+</html>
